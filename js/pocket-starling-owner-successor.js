@@ -1304,13 +1304,18 @@ into a user-facing failure.
     }
 
     async function prepareAuthoritativeDescriptor(witness, durable, authority) {
+      const restricted = witness.schema === WE01_SAVE_SCHEMA;
+      const reject = code => {
+        if (restricted) try { global.PocketStarlingSaveDiagnostic?.recordPreparationFailure(code); } catch (_error) {}
+        return null;
+      };
       const current = currentPrivate();
       const remoteEdit = global.PocketStarlingRemoteEditShadow;
       const publication = global.PocketStarlingDurablePublication;
       const source = await ensureStarlingAccepted(durable, authority);
       if (!current || !source || !sameHead(source.head, witness.expectedHead)
           || !remoteEdit || typeof remoteEdit.createEditor !== "function"
-          || !publication || typeof publication.descriptorFromPrepared !== "function") return null;
+          || !publication || typeof publication.descriptorFromPrepared !== "function") return reject("source-unavailable");
       try {
         const editor = await remoteEdit.createEditor({
           opened: { outcome: "opened", head: source.head, session: source.session },
@@ -1318,28 +1323,30 @@ into a user-facing failure.
           context: { syncedPocketId: current.owner.syncedPocketId },
           semanticAuthority: current.owner.semanticAuthority,
         });
-        const restricted = witness.schema === WE01_SAVE_SCHEMA;
+        if (!editor || typeof editor.prepareWorkingSet !== "function") return reject("editor-unavailable");
         const prepared = await editor.prepareWorkingSet(clone(witness.operations),
           clone(witness.preservationProjection), restricted ? {changeId:witness.changeId} : null);
-        if (!prepared || prepared.outcome !== "prepared") return null;
-        const descriptor = publication.descriptorFromPrepared(prepared);
+        if (!prepared || prepared.outcome !== "prepared") return reject("working-set-rejected");
+        let descriptor;
+        try { descriptor = publication.descriptorFromPrepared(prepared); }
+        catch (_error) { return reject("descriptor-invalid"); }
         const deleteRetentions = Array.isArray(prepared.p170DeleteRetentions)
           ? prepared.p170DeleteRetentions.map(validateDeleteRetention).filter(Boolean) : [];
         const deleteRetention = witness.deleteContinuity && deleteRetentions.length === 1
           && deleteRetentions[0].nodeId === witness.deleteContinuity.nodeId
           ? deleteRetentions[0] : null;
         if (witness.deleteContinuity && !deleteRetention) return null;
-        if (!descriptor || !sameHead(descriptor.expectedHead,witness.expectedHead)) return null;
+        if (!descriptor || !sameHead(descriptor.expectedHead,witness.expectedHead)) return reject("descriptor-head-mismatch");
         if (!restricted) return Object.freeze({descriptor,deleteRetention});
         const canonBinding = prepared.workingEdition;
-        if (!global.PocketStarlingLogicalEditShadow?.validEditionMetadata(canonBinding,descriptor.syncedPocketId)
-            || !validSemanticFingerprint(descriptor.semanticFingerprint)
-            || descriptor.semanticFingerprint !== witness.targetFingerprint
-            || canonBinding.lastChange.changeId !== witness.changeId
-            || !sameHead(canonBinding.lastChange.originalHead,witness.expectedHead)) return null;
+        if (!global.PocketStarlingLogicalEditShadow?.validEditionMetadata(canonBinding,descriptor.syncedPocketId)) return reject("canon-invalid");
+        if (!validSemanticFingerprint(descriptor.semanticFingerprint)) return reject("fingerprint-invalid");
+        if (descriptor.semanticFingerprint !== witness.targetFingerprint) return reject("fingerprint-mismatch");
+        if (canonBinding.lastChange.changeId !== witness.changeId
+            || !sameHead(canonBinding.lastChange.originalHead,witness.expectedHead)) return reject("change-binding-invalid");
         const changeDigest = await restrictedChangeDigest(witness,descriptor);
-        return changeDigest ? Object.freeze({descriptor,deleteRetention,canonBinding,changeDigest}) : null;
-      } catch (_error) { return null; }
+        return changeDigest ? Object.freeze({descriptor,deleteRetention,canonBinding,changeDigest}) : reject("digest-unavailable");
+      } catch (error) { return reject(error?.code === "remote-edit-authority-mismatch" ? "candidate-authority-invalid" : "prepare-threw"); }
     }
 
     async function persistAuthoritativeWitness(durable, witness) {
@@ -1573,7 +1580,10 @@ into a user-facing failure.
       if (!prepared) return failure("starling-save-unsettled");
       witness = freeze({ ...witness, ...prepared, phase: "prepared" });
       local = await persistAuthoritativeWitness(local, witness);
-      if (!local) return failure("starling-save-local-confirmation-unsettled");
+      if (!local) {
+        if (restricted) try { global.PocketStarlingSaveDiagnostic?.recordPreparationFailure("prepared-custody-invalid"); } catch (_error) {}
+        return failure("starling-save-local-confirmation-unsettled");
+      }
       const committed = await completeAuthoritativeSave(local, canonical.bytes, { casAttempted: false });
       return committed ? Object.freeze({ ok: true }) : failure("starling-save-unsettled");
     }

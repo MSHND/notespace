@@ -88,6 +88,9 @@ substage timing around already-existing steady-Starling operations.
   let latest = null;
   let serial = 0;
   let currentDetailActive = null;
+  // Restricted Save preparation: one fixed, non-content-bearing rejection code.
+  let preparationFailure = null;
+  const PREPARATION_FAILURE_CODES = Object.freeze(["source-unavailable","editor-unavailable","working-set-rejected","base-input-invalid","base-preservation-invalid","base-not-empty","base-lineage-invalid","operation-not-admitted","compose-operation-rejected","change-node-unproved","change-effects-invalid","change-canonical-invalid","change-digest-unavailable","change-metadata-invalid","projection-rejected","candidate-materialization","candidate-authority-invalid","canon-binding-invalid","canon-content-mismatch","ordinary-equivalence-mismatch","semantic-fingerprint-mismatch","descriptor-invalid","descriptor-head-mismatch","canon-invalid","fingerprint-invalid","fingerprint-mismatch","change-binding-invalid","digest-unavailable","prepare-threw","prepared-custody-invalid"]);
 
   function isObject(value) {
     return !!value && typeof value === "object" && !Array.isArray(value);
@@ -509,6 +512,7 @@ substage timing around already-existing steady-Starling operations.
         };
         activeRef.current = active;
         currentDetailActive = active;
+        preparationFailure = null;
         publish(active, "started");
         const wrappedInput = input && typeof input.freezePayload === "function"
           ? {
@@ -551,6 +555,11 @@ substage timing around already-existing steady-Starling operations.
   });
 
   global.PocketStarlingSaveDiagnostic = frozen({
+    recordPreparationFailure(code) {
+      if (currentDetailActive && preparationFailure === null && PREPARATION_FAILURE_CODES.includes(code))
+        preparationFailure = code;
+    },
+    getPreparationFailure() { return preparationFailure; },
     getLatest() {
       if (!latest) return null;
       return frozen({

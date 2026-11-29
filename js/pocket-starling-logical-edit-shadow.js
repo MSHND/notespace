@@ -1786,23 +1786,27 @@
     }
     return true;
   }
+  function editionPreparationRejected(code) {
+    try { global.PocketStarlingSaveDiagnostic?.recordPreparationFailure(code); } catch (_error) {}
+    return null;
+  }
   async function editionPrior(state, input, projection) {
     if (!exact(input, ["changeId","expectedHead"]) || !validChangeId(input.changeId) || !validEditionHead(input.expectedHead)
-        || !projection.supplied || Object.hasOwn(projection.value.dataExtras, WE01_CANON_KEY)) return null;
+        || !projection.supplied || Object.hasOwn(projection.value.dataExtras, WE01_CANON_KEY)) return editionPreparationRejected("base-input-invalid");
     const prior = await load(state, state.root.preservationRef, "preservation");
-    if (!prior.ok || !validPreservation(state.logical,prior.object)) return null;
+    if (!prior.ok || !validPreservation(state.logical,prior.object)) return editionPreparationRejected("base-preservation-invalid");
     const metadata = prior.object.value.dataExtras[WE01_CANON_KEY];
     const pocket = state.semanticBinding.syncedPocketId;
     if (metadata === undefined) {
       const content = await load(state,state.root.contentRef,"content-trie");
       if (!content.ok || !validContentTrie(state.logical,content.object) || content.object.hasValue
           || content.object.children.length || prior.object.value.tombstones.length || input.expectedHead.revision !== 1)
-        return null;
+        return editionPreparationRejected("base-not-empty");
       return {pocket, byNode:new Map(), touched:new Set(), input, acceptedChanges:[]};
     }
     if (!validEditionMetadata(metadata,pocket) || metadata.acceptedChanges.includes(input.changeId)
         || metadata.acceptedChanges.length >= WE01_CANON_LIMIT
-        || metadata.lastChange.originalHead.revision + 1 !== input.expectedHead.revision) return null;
+        || metadata.lastChange.originalHead.revision + 1 !== input.expectedHead.revision) return editionPreparationRejected("base-lineage-invalid");
     return {pocket, byNode:new Map(metadata.units.map(row => [row.nodeId,row])), touched:new Set(), input,
       acceptedChanges:metadata.acceptedChanges.slice()};
   }
@@ -1828,7 +1832,7 @@
     for (const nodeId of [...edition.touched].sort()) {
       const prior = edition.byNode.get(nodeId) || null;
       const before = await editionNodeRefs(original,nodeId), after = await editionNodeRefs(state,nodeId);
-      if (!before || !after || !after[0] || (!!before[0] !== !!prior)) return null;
+      if (!before || !after || !after[0] || (!!before[0] !== !!prior)) return editionPreparationRejected("change-node-unproved");
       if (prior && before[0] === after[0] && before[1] === after[1]) continue;
       const unique = edition.pocket + ":" + edition.input.changeId + ":" + (++ordinal);
       const row = {nodeId, unitId:prior ? prior.unitId : "u:" + unique, versionId:"v:" + unique};
@@ -1838,21 +1842,21 @@
       units.set(nodeId,row);
       effects.push({nodeId,unitId:row.unitId,originalVersionId:prior ? prior.versionId : null,acceptedVersionId:row.versionId});
     }
-    if (!effects.length || units.size > WE01_CANON_LIMIT) return null;
+    if (!effects.length || units.size > WE01_CANON_LIMIT) return editionPreparationRejected("change-effects-invalid");
     const frozenChange = original.logical.canonical({operations,projection:projection.value,
       originalHead:edition.input.expectedHead,originalLogicalSealRef:original.acceptedSealRef,changeId:edition.input.changeId});
-    if (!frozenChange.ok) return null;
+    if (!frozenChange.ok) return editionPreparationRejected("change-canonical-invalid");
     let operationDigest;
     try {
       const digest = await global.crypto.subtle.digest("SHA-256",new TextEncoder().encode(frozenChange.bytes));
       operationDigest = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2,"0")).join("");
-    } catch (_error) { return null; }
+    } catch (_error) { return editionPreparationRejected("change-digest-unavailable"); }
     const metadata = {schema:WE01_CANON_KEY,syncedPocketId:edition.pocket,
       acceptedChanges:[...edition.acceptedChanges,edition.input.changeId],
       units:[...units.values()].sort((a,b)=>a.nodeId.localeCompare(b.nodeId)),lastChange:{
         changeId:edition.input.changeId,originalHead:edition.input.expectedHead,
         originalLogicalSealRef:original.acceptedSealRef,operationDigest,effects}};
-    if (!validEditionMetadata(metadata,edition.pocket)) return null;
+    if (!validEditionMetadata(metadata,edition.pocket)) return editionPreparationRejected("change-metadata-invalid");
     return {metadata, value:{...projection.value,dataExtras:{...projection.value.dataExtras,[WE01_CANON_KEY]:metadata}}};
   }
 
@@ -1891,8 +1895,10 @@
     const deleteRetentions = [];
     for (let operationIndex = 0; operationIndex < captured.operations.length; operationIndex += 1) {
       const operation = captured.operations[operationIndex];
-      if (edition && !await editionOperationAllowed(workingState,operation,edition))
+      if (edition && !await editionOperationAllowed(workingState,operation,edition)) {
+        editionPreparationRejected("operation-not-admitted");
         return composeFailure("working-edition-operation-not-admitted",operationIndex);
+      }
       const workingBase = Object.freeze({});
       baseStates.set(workingBase, workingState);
       let result;
@@ -1910,6 +1916,7 @@
         result = await freshNode(workingBase, operation.input);
       baseStates.delete(workingBase);
       if (!result || result.ok !== true) {
+        if (edition) editionPreparationRejected("compose-operation-rejected");
         if (finalCandidate) semanticTransitions.delete(finalCandidate);
         return composeFailure(result && typeof result.reason === "string" ? result.reason : "invalid-compose-input", operationIndex);
       }
@@ -1963,6 +1970,7 @@
         projection.value,
       );
       if (!projected.ok) {
+        if (edition) editionPreparationRejected("projection-rejected");
         if (finalCandidate) semanticTransitions.delete(finalCandidate);
         return composeFailure(projected.reason || "invalid-owner-projection");
       }

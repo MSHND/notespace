@@ -449,11 +449,19 @@
           // Canon provenance is protected material, not an editor-supplied extra.
           // Verify it exactly before comparing the entire ordinary document.
           const edition = args[2], canon = prepared.workingEdition;
+          const recordRestrictedFailure = code => {
+            if (edition !== null && edition !== undefined)
+              try { global.PocketStarlingSaveDiagnostic?.recordPreparationFailure(code); } catch (_error) {}
+          };
           if (edition !== null && edition !== undefined) {
             const core = global.PocketStarlingLogicalEditShadow;
-            const reject = () => Object.freeze({ outcome: "admission-rejected", reason: "semantic-equivalence-mismatch" });
+            const reject = code => {
+              recordRestrictedFailure(code);
+              return Object.freeze({ outcome: "admission-rejected", reason: "semantic-equivalence-mismatch" });
+            };
             try {
-              const document = bytes && JSON.parse(bytes);
+              if (!bytes) return reject("candidate-materialization");
+              const document = JSON.parse(bytes);
               const expected = JSON.parse(activeAdmission.expectedBytes);
               const key = core?.WE01_CANON_KEY;
               const metadata = document?.dataExtras?.[key];
@@ -465,23 +473,25 @@
                   || !sameHead(canon.lastChange.originalHead, prepared.expectedHead)
                   || !sameHead(prepared.expectedHead, activeAdmission.expectedHead)
                   || metadata.units.length !== document.nodes.length
-                  || !document.nodes.every(node => metadata.units.some(row => row.nodeId === node.id))) return reject();
+                  || !document.nodes.every(node => metadata.units.some(row => row.nodeId === node.id))) return reject("canon-binding-invalid");
               const actualCanon = logical.canonical(metadata), intendedCanon = logical.canonical(canon);
-              if (!actualCanon.ok || !intendedCanon.ok || actualCanon.bytes !== intendedCanon.bytes) return reject();
+              if (!actualCanon.ok || !intendedCanon.ok || actualCanon.bytes !== intendedCanon.bytes) return reject("canon-content-mismatch");
               const projected = { ...document, dataExtras: { ...document.dataExtras } };
               delete projected.dataExtras[key];
               const canonical = logical.canonical(projected);
-              if (!canonical?.ok) return reject();
+              if (!canonical?.ok) return reject("ordinary-equivalence-mismatch");
               bytes = canonical.bytes;
-            } catch (_error) { return reject(); }
+            } catch (_error) { return reject("canon-binding-invalid"); }
           } else if (canon !== undefined) {
             return Object.freeze({ outcome: "admission-rejected", reason: "semantic-equivalence-mismatch" });
           }
           if (!bytes || bytes !== activeAdmission.expectedBytes) {
+            recordRestrictedFailure("ordinary-equivalence-mismatch");
             return Object.freeze({ outcome: "admission-rejected", reason: "semantic-equivalence-mismatch" });
           }
           const semanticFingerprint = await fingerprint(bytes);
           if (!semanticFingerprint || semanticFingerprint !== activeAdmission.expectedFingerprint) {
+            recordRestrictedFailure("semantic-fingerprint-mismatch");
             return Object.freeze({ outcome: "admission-rejected", reason: "semantic-equivalence-mismatch" });
           }
           const result = { ...prepared };

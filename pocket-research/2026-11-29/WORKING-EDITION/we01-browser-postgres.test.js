@@ -130,6 +130,7 @@ async function openWithSyncedFixturePasskey(reader, writer, prf, closeWriter = f
 // Fixed public diagnostic codes and HTTP status only; never emit request
 // bodies, passkey material, identifiers, content or arbitrary errors.
 const SAFE_WE01_REASONS = new Set(["starling-save-unsettled","starling-save-preparation-invalid","starling-save-local-confirmation-unsettled","starling-reentry-required","starling-cutover-adoption-ineligible","starling-cutover-bootstrap-failed","starling-cutover-preparation-invalid","starling-cutover-authority-unavailable","additional-device-open-failed","owner-adoption-failed","account-fresh-passkey-required","additional-device-target-stale","additional-device-target-dirty","service-session-invalid","service-session-expired","service-webauthn-failed","service-authorisation-failed","service-request-invalid","service-storage-failed","service-state-invalid"]);
+const SAFE_WE01_PREPARATION = new Set(["source-unavailable","editor-unavailable","working-set-rejected","base-input-invalid","base-preservation-invalid","base-not-empty","base-lineage-invalid","operation-not-admitted","compose-operation-rejected","change-node-unproved","change-effects-invalid","change-canonical-invalid","change-digest-unavailable","change-metadata-invalid","projection-rejected","candidate-materialization","candidate-authority-invalid","canon-binding-invalid","canon-content-mismatch","ordinary-equivalence-mismatch","semantic-fingerprint-mismatch","descriptor-invalid","descriptor-head-mismatch","canon-invalid","fingerprint-invalid","fingerprint-mismatch","change-binding-invalid","digest-unavailable","prepare-threw","prepared-custody-invalid"]);
 const SAFE_WE01_STAGES = new Set(["pre-authority","authority-read","reentry-validated","payload-prepared","captured","prepared","objects-present","cas-ambiguous","conflict","remote-proved","accepted"]);
 async function diagnoseWe01(client, start, kind, reason) {
   const safe = value => SAFE_WE01_REASONS.has(value) ? value : "other";
@@ -137,6 +138,10 @@ async function diagnoseWe01(client, start, kind, reason) {
     window.PocketStarlingSaveDiagnostic?.getLatest()?.highestStage ?? null).catch(() => null);
   console.log("WE01_DIAG " + kind + " reason=" + safe(reason)
     + " stage=" + (SAFE_WE01_STAGES.has(stage) ? stage : "other"));
+  if (kind === "restricted-save") {
+    const preparation = await client.page.evaluate(() => window.PocketStarlingSaveDiagnostic?.getPreparationFailure?.() ?? null).catch(() => null);
+    console.log("WE01_DIAG restricted-preparation gate=" + (SAFE_WE01_PREPARATION.has(preparation) ? preparation : "other"));
+  }
   const names = ["beginAuthentication","finishAuthentication","readShadowHead","compareAndSetShadowHead","putOpaqueObject","objectPresence","getOpaqueObject","readPersistenceAuthority","commitStarlingAuthorityAdoption"];
   for (const item of client.responses.slice(start).filter(x => x.response.status() >= 400).slice(0, 12)) {
     const name = names.find(key => ROUTES[key] === item.route) || "other";
@@ -407,6 +412,30 @@ test("WE01 diagnostic: actual connected root capture, cancel, child connection, 
   assert.deepEqual(byIdentity(await contents(b.page)), byIdentity(edited));
   const h4 = await saveAndObserve(b, sql, activated.pocket, h3);
   await synchroniseVirtualCounter(a, b);
+  // Fault the acknowledgement of the actual native browser fetch, not a
+  // second APIRequestContext request that may change browser-only headers.
+  await a.page.addInitScript(({casPath}) => {
+    const nativeFetch = window.fetch.bind(window);
+    let armed = false, status = null, reason = "other";
+    const safe = new Set(["service-origin-rejected","service-request-context-invalid","service-session-invalid","service-session-expired","service-authorisation-failed","service-persistence-authority-transition-active","service-request-invalid","service-storage-failed","service-state-invalid","service-operation-reuse"]);
+    window.__we01NativeAckFault = Object.freeze({
+      arm() { armed = true; status = null; reason = "other"; },
+      stop() { armed = false; return {status, reason}; },
+    });
+    window.fetch = async (input, init) => {
+      if (!armed || typeof input !== "string" || init?.method !== "POST") return nativeFetch(input, init);
+      const url = new URL(input, location.href);
+      if (url.origin !== location.origin || url.pathname !== casPath) return nativeFetch(input, init);
+      const response = await nativeFetch(input, init);
+      status = response.status;
+      if (status !== 200) {
+        try { const code = (await response.json())?.reason; if (safe.has(code)) reason = code; } catch (_error) {}
+      } else {
+        try { await response.body?.cancel(); } catch (_error) {}
+      }
+      throw new TypeError("WE01 fictional acknowledgement unavailable");
+    };
+  }, {casPath: SERVICE_ROOT + ROUTES.compareAndSetShadowHead});
   await a.page.reload();
   const finalOpenStart = a.responses.length;
   const finalOpen = await a.page.evaluate(() => PocketSyncActiveIntegration.openExisting());
@@ -431,23 +460,29 @@ test("WE01 diagnostic: actual connected root capture, cancel, child connection, 
     const request = route.request().postDataJSON();
     sent = { pocket: request.syncedPocketId, expectedHead: request.expectedHead,
       candidate: request.candidateSealStorageRef };
-    const response = await route.fetch({ maxRedirects: 0 });
-    try { serverStatus = response.status(); }
-    finally { await response.dispose(); await route.abort(); }
+    await route.continue();
   };
   const failConfirmation = route => sent === null ? route.continue() : route.abort();
   await a.page.route(casUrl, loseAck);
   await a.page.route(readUrl, failConfirmation);
-  let unknown;
+  await a.page.evaluate(() => window.__we01NativeAckFault.arm());
+  let unknown, nativeAck;
   try {
     unknown = await a.page.evaluate(async () => {
       const result = await exportTree({ returnDetails: true, downloadFallback: false });
       return { ok: result.ok, dirty: hasPocketUnsavedChanges() };
     });
   } finally {
-    await a.page.unroute(casUrl, loseAck);
-    await a.page.unroute(readUrl, failConfirmation);
+    try { nativeAck = await a.page.evaluate(() => window.__we01NativeAckFault.stop()); }
+    finally {
+      await a.page.unroute(casUrl, loseAck);
+      await a.page.unroute(readUrl, failConfirmation);
+    }
   }
+  serverStatus = nativeAck.status;
+  if (serverStatus !== 200) console.log("WE01_DIAG legacy-native-cas status=" +
+    (Number.isInteger(serverStatus) && serverStatus >= 100 && serverStatus <= 599 ? serverStatus : "none") +
+    " reason=" + nativeAck.reason);
   assert.equal(attempts, 1, "Do not issue another CAS in this uncertain Save");
   assert.equal(serverStatus, 200, "Require actual native acceptance before dropping ACK");
   assert.equal(sent.pocket, activated.pocket);
