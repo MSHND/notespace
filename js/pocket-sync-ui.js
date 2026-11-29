@@ -87,6 +87,10 @@
       && typeof integration.continueOwnerlessFirstCreate === "function";
     if (!global.document || global.PocketSyncUiInstalled) return false;
     const document = global.document;
+    // Preview only: the existing server policy independently admits creation.
+    const fictionalPreview = global.location?.protocol === "https:"
+      && global.location.hostname === "localhost"
+      && new URLSearchParams(global.location.search).get("we01-fictional") === "1";
     const button = document.getElementById("cmdSync");
     const topbarButton = document.getElementById("btnOpenSynced");
     if (!(button instanceof global.HTMLButtonElement) || !(topbarButton instanceof global.HTMLButtonElement)) return false;
@@ -321,7 +325,11 @@
         body.textContent = "Use an existing Pocket account, or create a new one.";
         primary.textContent = "Use existing account";
         createAccount.hidden = false;
-        createAccount.textContent = "Create new account";
+        createAccount.textContent = fictionalPreview ? "Create blank fictional Pocket" : "Create new account";
+        if (fictionalPreview) {
+          body.textContent = "Fictional testing only. Create a blank Pocket with a new account; never enter personal information.";
+          primary.hidden = true;
+        }
       } else if (mode === "ownerless-continue") {
         title.textContent = "Continue Synced Pocket setup";
         body.textContent = "Setup is saved on this device. Continue when you're ready.";
@@ -480,6 +488,10 @@
     }
     async function runOwnerlessStart(accountPath) {
       if (busy || discovering || !ownerlessCapable || !["existing-unbound", "new-account"].includes(accountPath)) return;
+      if (fictionalPreview && accountPath !== "new-account") {
+        ownerlessAttention("This fictional setup requires a new account.");
+        return;
+      }
       if (!eligibleCreate(owner())) {
         ownerlessAttention("The current Pocket changed before setup could begin.");
         return;
@@ -488,7 +500,8 @@
       status.textContent = "Setting up Synced Pocket…";
       let result;
       try {
-        result = await integration.startOwnerlessFirstCreate({ accountPath });
+        result = await integration.startOwnerlessFirstCreate(fictionalPreview && accountPath === "new-account"
+          ? { accountPath, initialDocument: "blank" } : { accountPath });
       } catch (_error) {
         result = { ok: false, reason: "ownerless-first-create-unavailable" };
       }

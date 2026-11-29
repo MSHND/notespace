@@ -1,5 +1,12 @@
 /* Empty state, tree rendering, overflow labels, add/rename/delete commands. */
 
+// Presentation-only preview. The URL is not an authority or data-access grant.
+function workingEditionPaperPreview() {
+  const loc = globalThis.location;
+  return loc?.protocol === "https:" && loc.hostname === "localhost"
+    && new URLSearchParams(loc.search).get("we01-fictional") === "1";
+}
+
 function buildEmptyState(queryText = "", focusRoot = null) {
   const li = document.createElement("li");
   li.className = "treeEmptyHint";
@@ -43,9 +50,16 @@ function buildEmptyState(queryText = "", focusRoot = null) {
     addAction("Add here", () => addItemsFromPrimaryAction());
     addAction("Full pocket", () => clearFocusAndReturnHome("Back to full pocket."));
   } else if (!hasNodes) {
-    title.textContent = "Nothing here yet.";
-    text.textContent = "Add the first item when you're ready.";
-    addAction("Add item", () => addItemsFromPrimaryAction());
+    if (workingEditionPaperPreview()) {
+      card.classList.add("we01BlankPaper");
+      title.textContent = "A little room to think.";
+      text.textContent = "Write something. Enter keeps it here; Save persists it.";
+      addAction("Write a thought", () => addItemsFromPrimaryAction());
+    } else {
+      title.textContent = "Nothing here yet.";
+      text.textContent = "Add the first item when you're ready.";
+      addAction("Add item", () => addItemsFromPrimaryAction());
+    }
   } else {
     title.textContent = "Nothing here yet.";
     text.textContent = "Add a thought here, or return to the full tree.";
@@ -313,6 +327,8 @@ function orderedFilterWordPrefixMatch(query, candidate) {
 
 function renderTree(options = {}) {
   clearMainMountedNodeRegistry();
+  const paperPreview = workingEditionPaperPreview();
+  el.treeRoot?.classList?.toggle("we01PaperPreview", false);
   if (typeof canShowPocketTree === "function" && !canShowPocketTree()) {
     if (el.treeRoot instanceof HTMLElement) {
       el.treeRoot.innerHTML = "";
@@ -321,6 +337,7 @@ function renderTree(options = {}) {
     if (typeof refreshTreeLabelOverflowTitles === "function") refreshTreeLabelOverflowTitles();
     return;
   }
+  el.treeRoot?.classList?.toggle("we01PaperPreview", paperPreview);
   const query = cleanText(el.search.value, 120);
   const queryWords = filterWordRuns(query);
   const filtering = queryWords.length > 0;
@@ -353,6 +370,10 @@ function renderTree(options = {}) {
   const descendantResults = new Map();
 
   function evaluateMatch(node) {
+    if (paperPreview) {
+      const words = filterWordRuns(nodeSearchText(node));
+      return queryWords.every(fragment => words.some(word => word.startsWith(fragment)));
+    }
     return orderedFilterWordPrefixMatch(query, nodeSearchText(node));
   }
 
@@ -431,7 +452,8 @@ function renderTree(options = {}) {
       input.className = "labelEdit";
       input.type = "text";
       input.value = node.label || "";
-      input.placeholder = state.inlineEdit.isNew ? "What belongs here?" : "Rename item";
+      input.placeholder = state.inlineEdit.isNew
+        ? (paperPreview ? "Write a thought…" : "What belongs here?") : "Rename item";
       input.setAttribute("data-edit-id", node.id);
       let finished = false;
       const finishCommitWith = (value, options = {}) => {
@@ -493,6 +515,31 @@ function renderTree(options = {}) {
       label.textContent = node.label;
       label.setAttribute("data-full-label", cleanText(node.label, 500) || getPath(node.id));
       row.appendChild(label);
+      if (paperPreview && !state.inlineEdit.id && nodeMatches && !isManagedSystemBucketNode(node)) {
+        const actions = document.createElement("span");
+        actions.className = "we01RowActions";
+        const action = (copy, run) => {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.textContent = copy;
+          button.addEventListener("click", event => {
+            event.preventDefault();
+            event.stopPropagation();
+            if (state.inlineEdit.id || (typeof canShowPocketTree === "function" && !canShowPocketTree())) return;
+            cancelPendingCopyClick();
+            run();
+          });
+          actions.appendChild(button);
+        };
+        action("Edit thought", () => {
+          // Use the ordinary guarded rename command, not a second editor.
+          state.selectedId = node.id;
+          renameSelected();
+        });
+        // Do not derive placement from filter text.
+        if (!filtering) action("Add child", () => insertChildUnder(node.id));
+        row.appendChild(actions);
+      }
     }
 
     const contentIndicator = treeContentIndicatorForNode(node);

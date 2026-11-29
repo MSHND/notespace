@@ -46,7 +46,7 @@ async function installNativeAckFault(page) {
   }, {casPath: SERVICE_ROOT + ROUTES.compareAndSetShadowHead});
 }
 
-async function openBrowser(browser, origin, nativeAckFault = false) {
+async function openBrowser(browser, origin, nativeAckFault = false, paperPreview = false) {
   const context = await browser.newContext({ ignoreHTTPSErrors: true });
   await context.route("**/*", (route) => new URL(route.request().url()).origin === origin
     ? route.continue() : route.abort());
@@ -68,7 +68,7 @@ async function openBrowser(browser, origin, nativeAckFault = false) {
       responses.push({ route: url.pathname.slice(SERVICE_ROOT.length), response });
     }
   });
-  assert.equal((await page.goto(origin)).status(), 200);
+  assert.equal((await page.goto(paperPreview ? origin + "/?we01-fictional=1" : origin)).status(), 200);
   assert.equal(await page.evaluate(() => Boolean(window.isSecureContext
     && window.PocketSyncActiveIntegration
     && window.PocketStarlingRealTruthAdmission)), true);
@@ -751,4 +751,216 @@ test("WE01 restricted new owner: permanent identity, atomic receipt, independent
   assert.equal(refused.ok,false);
   assert.deepEqual(await protectedCustodyFingerprint(b.page,pocket),retained);
   assert.deepEqual(await sqlState(sql,pocket),after);
+});
+
+
+// New real-controls witness; prior native, legacy and restricted witnesses remain intact.
+async function we01Door(page, action, selector, nextSelector) {
+  await page.getByRole("button",{name:action,exact:true}).click();
+  await page.locator(selector+":visible, "+nextSelector+":visible").first().waitFor({state:"visible"});
+  if (await page.locator(selector).isVisible()) await page.locator(selector).click();
+  await page.locator(nextSelector+":visible").waitFor({state:"visible"});
+}
+async function we01VisibleCreate(page) {
+  await page.evaluate(async()=>{
+    const directory=await navigator.storage.getDirectory();
+    window.showSaveFilePicker=()=>directory.getFileHandle("we01-fictional-recovery.json",{create:true});
+    const original=navigator.credentials.create;
+    let prf=null;
+    navigator.credentials.create=async function(options){
+      const credential=await original.call(this,options);
+      const output=credential?.getClientExtensionResults().prf?.results?.first;
+      if(output)prf={id:credential.id,salt:Array.from(new Uint8Array(options.publicKey.extensions.prf.eval.first)),output:Array.from(new Uint8Array(output))};
+      return credential;
+    };
+    window.__we01TakePrf=()=>{navigator.credentials.create=original;delete window.__we01TakePrf;return prf;};
+  });
+  try{
+    await we01Door(page,"New","#cmdNewSyncedPocket",".vaultDialogCreateAccount");
+    await page.getByRole("button",{name:"Create blank fictional Pocket",exact:true}).click();
+    const next=page.getByRole("button",{name:"Continue setup",exact:true});
+    const paper=page.getByRole("button",{name:"Write a thought",exact:true});
+    for(let step=0;step<10;step++){
+      await next.or(paper).first().waitFor({state:"visible"});
+      if(await paper.isVisible()) break;
+      await next.click();
+      // Busy is disabled during the actual stage; wait for the next stage or paper.
+      await page.waitForFunction(()=> {
+        const button=[...document.querySelectorAll(".vaultDialogPrimary")].find(b=>b.textContent==="Continue setup");
+        return !button || !button.disabled || document.querySelector(".we01BlankPaper");
+      });
+    }
+    await paper.waitFor({state:"visible"});
+    await page.locator(".vaultDialogOverlay:has(#syncSetupTitle)").waitFor({state:"hidden"});
+    return await page.evaluate(()=>window.__we01TakePrf());
+  }finally{
+    await page.evaluate(()=>window.__we01TakePrf?.()).catch(()=>{});
+  }
+}
+async function we01VisibleOpen(reader,writer,prf){
+  const {credentials}=await writer.cdp.send("WebAuthn.getCredentials",{authenticatorId:writer.authenticatorId});
+  assert.equal(credentials.length,1);
+  assert.equal(credentials[0].rpId,"localhost");
+  await reader.cdp.send("WebAuthn.addCredential",{authenticatorId:reader.authenticatorId,credential:credentials[0]});
+  await writer.context.close();
+  assert.equal(writer.page.isClosed(),true);
+  await reader.page.evaluate(({id,salt,output})=>{
+    const native=navigator.credentials.get;
+    navigator.credentials.get=async function(options){
+      const credential=await native.call(this,options);
+      const input=options.publicKey.extensions?.prf?.eval?.first;
+      if(!input||credential?.getClientExtensionResults().prf?.results?.first)return credential;
+      const requested=Array.from(new Uint8Array(input));
+      if(credential?.id!==id||requested.length!==salt.length||!requested.every((v,i)=>v===salt[i]))
+        throw new Error("Disposable PRF transfer scope mismatch");
+      Object.defineProperty(credential,"getClientExtensionResults",{value:()=>({prf:{results:{first:Uint8Array.from(output).buffer}}})});
+      return credential;
+    };
+    window.__we01RestoreGet=()=>{navigator.credentials.get=native;output.fill(0);delete window.__we01RestoreGet;};
+  },prf);
+  try{
+    await we01Door(reader.page,"Open","#cmdOpenSyncedPocket",".vaultDialogPrimary");
+    await reader.page.getByRole("button",{name:"Open synced Pocket",exact:true}).click();
+    await reader.page.locator(".we01PaperPreview .row[data-node-id]").first().waitFor({state:"visible"});
+    await reader.page.locator(".vaultDialogOverlay:has(#syncSetupTitle)").waitFor({state:"hidden"});
+  }finally{
+    await reader.page.evaluate(()=>window.__we01RestoreGet?.()).catch(()=>{});
+  }
+}
+async function we01VisibleSave(client,sql,pocket){
+  const start=client.responses.length;
+  assert.equal(await client.page.evaluate(()=>hasPocketUnsavedChanges()),true);
+  await client.page.locator("#btnExportTree").click();
+  await client.page.waitForFunction(()=>!hasPocketUnsavedChanges(),null,{timeout:45000});
+  const calls=client.responses.slice(start);
+  const settlements=calls.filter(x=>x.route===ROUTES.compareAndSetShadowHead&&x.response.request().postDataJSON().workingEdition==="settle");
+  assert.equal(settlements.length,1);
+  assert.equal(settlements[0].response.status(),200);
+  const sent=settlements[0].response.request().postDataJSON();
+  const receipts=calls.filter(x=>x.route===ROUTES.readShadowHead&&x.response.request().postDataJSON().workingEdition==="receipt");
+  assert.equal(receipts.length,1);
+  assert.equal((await receipts[0].response.json()).status,"committed");
+  assert.equal(calls.filter(x=>x.route===ROUTES.conditionalUpload).length,0);
+  return {sent,head:await observeRestrictedReceipt(sql,pocket,sent)};
+}
+async function we01Filter(page,query,id){
+  const search=page.locator("#search");
+  await search.fill(query);
+  // A child can also match its authorised parent's path. Verify the exact
+  // visible row; do not require an unrelated selection change.
+  const row=page.locator(".we01PaperPreview .row[data-node-id="+JSON.stringify(id)+"]");
+  await row.waitFor({state:"visible"});
+  assert.equal(await row.getAttribute("data-node-id"),id);
+  assert.equal(await row.getByRole("button",{name:"Edit thought",exact:true}).count(),1);
+}
+test("WE01 writing-first: visible capture, Filter, Save and fresh browser continuity",{timeout:240000},async t=>{
+  const db=new URL(process.env.POCKET_SYNC_DATABASE_URL);
+  assert.ok(["localhost","127.0.0.1"].includes(db.hostname)&&db.pathname==="/pocket_we01_research");
+  const sql=new Pool({connectionString:db.href});
+  const server=https.createServer({cert:fs.readFileSync(process.env.POCKET_P382_CERT),key:fs.readFileSync(process.env.POCKET_P382_KEY)});
+  let application,browser,prf;
+  t.after(async()=>{prf?.output.fill(0);try{await browser?.close();}finally{
+    if(server.listening)await new Promise(resolve=>server.close(resolve));
+    try{await application?.close();}finally{await sql.end();}
+  }});
+  const {rows:[version]}=await sql.query("SELECT version()");
+  assert.match(version.version,/^PostgreSQL 18\./);
+  server.listen(0,"127.0.0.1");await once(server,"listening");
+  const origin="https://localhost:"+server.address().port;
+  const policyId="we01-fictional-"+require("node:crypto").randomUUID();
+  application=createSyncServerApplication({trustedOrigin:origin,rpId:"localhost",rpName:"WE01 fictional research",
+    serviceRoot:SERVICE_ROOT,postgres:{connectionString:db.href},credentialAlgorithms:[-7],
+    ceremonyLifetimeMs:300000,sessionLifetimeMs:2592000000,recoveryProofVerifier:createUnavailableRecoveryProofVerifier(),
+    workingEditionPolicy:{schema:"pocket.working-edition.fictional-owner.v1",policyId,expiresAt:new Date(Date.now()+3600000).toISOString()}});
+  await application.preflight();
+  server.on("request",createProductionIntegrationHandler({application,browserRoot:ROOT,serviceRoot:SERVICE_ROOT}));
+  browser=await chromium.launch({executablePath:process.env.CHROME_BIN,headless:true,args:["--disable-dev-shm-usage"]});
+  const a=await openBrowser(browser,origin,false,true);
+  prf=await we01VisibleCreate(a.page);
+  assert.equal(prf?.output.length,32);
+  const initialRows=(await sql.query("SELECT record_key, record FROM public.pocket_sync_records WHERE collection='pockets'")).rows;
+  assert.equal(initialRows.length,1);
+  const pocket=initialRows[0].record_key;
+  assert.equal(initialRows[0].record.workingEdition.policyId,policyId);
+  assert.equal(initialRows[0].record.workingEdition.stage,"setup");
+  assert.equal(initialRows[0].record.revision,1);
+  const initialContent=await a.page.evaluate(async id=>{
+    await PocketSyncDeviceStore.open();
+    const record=await PocketSyncDeviceStore.readPocket(id);
+    const bundle=await PocketSyncCrypto.openMasterKeyBundle(record.deviceEnvelope.record,
+      record.deviceWrappingKey,record.deviceEnvelope.context,[]);
+    const transport=PocketSyncRemoteClient.createBrowserJsonTransport({serviceRoot:"/pocket-sync/v1"});
+    const remote=await PocketSyncRemoteClient.createContentService({transport}).downloadEncryptedRecord({
+      apiVersion:1,operationId:crypto.randomUUID(),syncedPocketId:id,revision:1
+    });
+    const payload=await PocketSyncCrypto.openContent(remote.encryptedRecord,bundle.masterKey,record.content.context);
+    const local=await PocketSyncCrypto.openContent(record.content.record,bundle.masterKey,record.content.context);
+    const normalised=normaliseInput(payload);
+    const empty=value=>Array.isArray(value)&&value.length===0;
+    return {revision:remote.revision,localRevision:record.content.context.revision,
+      same:JSON.stringify(payload)===JSON.stringify(local),
+      schema:payload.schema,blank:empty(payload.mainThoughtTree)&&empty(payload.mainThoughtTreeTombstones)
+        &&empty(payload.data?.mainThoughtTree)&&empty(payload.data?.mainThoughtTreeTombstones)
+        &&empty(normalised.nodes)&&empty(normalised.tombstones)};
+  },pocket);
+  assert.deepEqual(initialContent,{revision:1,localRevision:1,same:true,schema:"portal.export.v1",blank:true});
+  assert.deepEqual(await contents(a.page),[]);
+  const input=a.page.locator("input.labelEdit:visible");
+  await a.page.getByRole("button",{name:"Write a thought",exact:true}).click();
+  await input.waitFor({state:"visible"});
+  const root=await input.getAttribute("data-edit-id");
+  assert.ok(root);
+  await typeAndCommit(a.page,root,"Call electrician.");
+  const rootRow=a.page.locator('.row[data-node-id='+JSON.stringify(root)+']');
+  await rootRow.getByRole("button",{name:"Add child",exact:true}).click();
+  await input.waitFor({state:"visible"});
+  const child=await input.getAttribute("data-edit-id");
+  assert.ok(child&&child!==root);
+  await typeAndCommit(a.page,child,"Ask about downstairs lighting.");
+  const first=await we01VisibleSave(a,sql,pocket);
+  const canonA=await readRestrictedCanon(a.page,pocket);
+  assert.equal(first.head.revision,2);
+  assert.deepEqual(canonA.head,first.head);
+  assert.equal(canonA.metadata.units.length,2);
+  assert.equal(canonA.nodes.length,2);
+  const rootA=canonA.metadata.units.find(x=>x.nodeId===root);
+  const childA=canonA.metadata.units.find(x=>x.nodeId===child);
+  assert.ok(rootA.unitId!==root&&childA.unitId!==child&&rootA.unitId!==childA.unitId);
+  assert.equal(canonA.nodes.find(x=>x.id===child).parentId,root);
+  // Reverse-order prefixes must match actual rows, not a separate store.
+  await we01Filter(a.page,"light down about ask",child);
+  await we01Filter(a.page,"elec cal",root);
+  await a.page.locator("#search").fill("");
+  await rootRow.waitFor({state:"visible"});
+  const b=await openBrowser(browser,origin,false,true);
+  await b.page.setViewportSize({width:390,height:844});
+  assert.equal((await b.context.cookies(origin)).length,0);
+  assert.equal(await deviceId(b.page,pocket),null);
+  await we01VisibleOpen(b,a,prf);
+  assert.deepEqual(await readRestrictedCanon(b.page,pocket),canonA);
+  await we01Filter(b.page,"elec cal",root);
+  await b.page.locator("#search").fill("");
+  await b.page.locator('.row[data-node-id='+JSON.stringify(root)+']').getByRole("button",{name:"Edit thought",exact:true}).click();
+  await typeAndCommit(b.page,root,"Email electrician.");
+  const second=await we01VisibleSave(b,sql,pocket);
+  const canonB=await readRestrictedCanon(b.page,pocket);
+  const rootB=canonB.metadata.units.find(x=>x.nodeId===root);
+  assert.deepEqual(canonB.head,second.head);
+  assert.equal(second.head.revision,first.head.revision+1);
+  assert.notEqual(first.sent.operationId,second.sent.operationId);
+  assert.equal(rootB.unitId,rootA.unitId);
+  assert.notEqual(rootB.versionId,rootA.versionId);
+  assert.deepEqual(canonB.metadata.units.find(x=>x.nodeId===child),childA);
+  await we01Filter(b.page,"elec ema",root);
+  await b.page.locator("#search").fill("cal");
+  await b.page.locator('.row[data-node-id='+JSON.stringify(root)+']').waitFor({state:"hidden"});
+  assert.equal(await b.page.locator('.row[data-node-id='+JSON.stringify(root)+']').count(),0);
+  await b.page.locator("#search").fill("");
+  const aFresh=await openBrowser(browser,origin,false,true);
+  assert.equal((await aFresh.context.cookies(origin)).length,0);
+  assert.equal(await deviceId(aFresh.page,pocket),null);
+  await we01VisibleOpen(aFresh,b,prf);
+  assert.deepEqual(await readRestrictedCanon(aFresh.page,pocket),canonB);
+  await we01Filter(aFresh.page,"elec ema",root);
+  assert.equal((await readRestrictedCanon(aFresh.page,pocket)).nodes.find(x=>x.id===root).label,"Email electrician.");
 });
