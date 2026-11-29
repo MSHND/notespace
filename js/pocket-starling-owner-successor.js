@@ -18,6 +18,7 @@ into a user-facing failure.
   const LEGACY_AUTHORITY_STATE_SCHEMA = "pocket.starling.owner-authority-state.v2";
   const SWITCH_SCHEMA = "pocket.starling.authority-switch.v1";
   const SAVE_SCHEMA = "pocket.starling.authoritative-save.v1";
+  const WE01_SAVE_SCHEMA = "pocket.starling.authoritative-save.we01.v1";
   const MIGRATION_SCHEMA = "pocket.starling.owner-migration.v1";
   const HEAD_SCHEMA = "pocket.starling.head.v1";
   const DELETE_RECEIPT_SCHEMA = "pocket.starling.accepted-delete-receipt.v1";
@@ -333,10 +334,16 @@ into a user-facing failure.
 
   function validateSaveWitness(value) {
     if (value === null) return null;
-    if (!exact(value, ["schema", "authorityRevision", "expectedHead", "ceiling", "operations",
+    const restricted = value?.schema === WE01_SAVE_SCHEMA;
+    const fields = ["schema", "authorityRevision", "expectedHead", "ceiling", "operations",
       "preservationProjection", "targetFingerprint", "descriptor", "phase", "casMayHaveRun",
-      "deleteContinuity", "deleteRetention"])
-        || value.schema !== SAVE_SCHEMA
+      "deleteContinuity", "deleteRetention"];
+    if (restricted) fields.push("changeId","operationId","changeDigest","canonBinding");
+    if (!exact(value, fields)
+        || (!restricted && value.schema !== SAVE_SCHEMA)
+        || (restricted && (typeof value.changeId !== "string" || !/^c-[0-9a-f-]{36}$/.test(value.changeId)
+          || typeof value.operationId !== "string" || !value.operationId || value.operationId.length > 160
+          || (value.changeDigest !== null && !/^[a-f0-9]{64}$/.test(value.changeDigest))))
         || !Number.isSafeInteger(value.authorityRevision) || value.authorityRevision < 1
         || !Number.isSafeInteger(value.ceiling) || value.ceiling < 1
         || !Array.isArray(value.operations) || !isObject(value.preservationProjection)
@@ -353,11 +360,19 @@ into a user-facing failure.
     }
     if (value.phase !== "captured" && !descriptor) return null;
     if (value.phase === "cas-ambiguous" && !value.casMayHaveRun) return null;
+    if (restricted && ((["cas-ambiguous","conflict"].includes(value.phase) !== value.casMayHaveRun)
+        || (descriptor ? (!value.changeDigest || !value.canonBinding
+          || !global.PocketStarlingLogicalEditShadow?.validEditionMetadata(value.canonBinding,descriptor.syncedPocketId)
+          || value.canonBinding.lastChange.changeId !== value.changeId
+          || !sameHead(value.canonBinding.lastChange.originalHead,expectedHead))
+          : value.changeDigest !== null || value.canonBinding !== null))) return null;
     const deleteContinuity = value.deleteContinuity === null ? null : validateDeleteContinuity(value.deleteContinuity);
     const deleteRetention = value.deleteRetention === null ? null : validateDeleteRetention(value.deleteRetention);
     if ((deleteRetention && !deleteContinuity)
         || (deleteContinuity && deleteRetention && deleteContinuity.nodeId !== deleteRetention.nodeId)) return null;
-    return freeze({ schema: SAVE_SCHEMA, authorityRevision: value.authorityRevision, expectedHead,
+    return freeze({ schema: value.schema, authorityRevision: value.authorityRevision, expectedHead,
+      ...(restricted ? {changeId:value.changeId,operationId:value.operationId,changeDigest:value.changeDigest,
+        canonBinding:value.canonBinding} : {}),
       ceiling: value.ceiling, operations: clone(value.operations),
       preservationProjection: clone(value.preservationProjection), targetFingerprint: value.targetFingerprint,
       descriptor, phase: value.phase, casMayHaveRun: value.casMayHaveRun,
@@ -1264,6 +1279,28 @@ into a user-facing failure.
       return accepted;
     }
 
+    async function workingEditionMode() {
+      const service = options?.objectHeadService;
+      if (typeof service?.workingEditionMode !== "function") return false;
+      const current = currentPrivate(), operationId = nextOperationId("we01-mode");
+      if (!current || !operationId) return null;
+      try {
+        const value = await service.workingEditionMode({apiVersion:1,operationId,
+          syncedPocketId:current.owner.syncedPocketId});
+        return base.isSyncedOwnerSaveSessionCurrent(current.session) && typeof value === "boolean" ? value : null;
+      } catch (_error) { return null; }
+    }
+
+    async function restrictedChangeDigest(witness, descriptor) {
+      try {
+        const bytes = new TextEncoder().encode(JSON.stringify(["pocket.we01.opaque-change.v1",
+          witness.changeId, descriptor.expectedHead.schema, descriptor.expectedHead.revision,
+          descriptor.expectedHead.sealRef, descriptor.candidateSealStorageRef]));
+        const digest = await global.crypto.subtle.digest("SHA-256",bytes);
+        return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2,"0")).join("");
+      } catch (_error) { return null; }
+    }
+
     async function prepareAuthoritativeDescriptor(witness, durable, authority) {
       const current = currentPrivate();
       const remoteEdit = global.PocketStarlingRemoteEditShadow;
@@ -1279,8 +1316,9 @@ into a user-facing failure.
           context: { syncedPocketId: current.owner.syncedPocketId },
           semanticAuthority: current.owner.semanticAuthority,
         });
+        const restricted = witness.schema === WE01_SAVE_SCHEMA;
         const prepared = await editor.prepareWorkingSet(clone(witness.operations),
-          clone(witness.preservationProjection));
+          clone(witness.preservationProjection), restricted ? {changeId:witness.changeId} : null);
         if (!prepared || prepared.outcome !== "prepared") return null;
         const descriptor = publication.descriptorFromPrepared(prepared);
         const deleteRetentions = Array.isArray(prepared.p170DeleteRetentions)
@@ -1289,8 +1327,14 @@ into a user-facing failure.
           && deleteRetentions[0].nodeId === witness.deleteContinuity.nodeId
           ? deleteRetentions[0] : null;
         if (witness.deleteContinuity && !deleteRetention) return null;
-        return descriptor && sameHead(descriptor.expectedHead, witness.expectedHead)
-          ? Object.freeze({ descriptor, deleteRetention }) : null;
+        if (!descriptor || !sameHead(descriptor.expectedHead,witness.expectedHead)) return null;
+        if (!restricted) return Object.freeze({descriptor,deleteRetention});
+        const canonBinding = prepared.workingEdition;
+        if (!global.PocketStarlingLogicalEditShadow?.validEditionMetadata(canonBinding,descriptor.syncedPocketId)
+            || canonBinding.lastChange.changeId !== witness.changeId
+            || !sameHead(canonBinding.lastChange.originalHead,witness.expectedHead)) return null;
+        const changeDigest = await restrictedChangeDigest(witness,descriptor);
+        return changeDigest ? Object.freeze({descriptor,deleteRetention,canonBinding,changeDigest}) : null;
       } catch (_error) { return null; }
     }
 
@@ -1300,20 +1344,48 @@ into a user-facing failure.
       return next && await persistFromObservedState(durable, next) ? next : null;
     }
 
-    async function proveAndAcceptAuthoritative(durable, witness, expectedBytes = null) {
+    async function proveRestrictedOpened(opened, candidateHead, witness, expectedBytes) {
+      const logical = global.PocketStarlingObjectSealShadow;
+      const core = global.PocketStarlingLogicalEditShadow;
+      const materialize = global.PocketStarlingMaterializeShadow;
+      if (!opened?.session?.semanticBaseProof || !sameHead(opened.head,candidateHead)
+          || !logical || !core || !materialize) return false;
+      try {
+        const result = await materialize.materializeAccepted(opened.session);
+        if (!result?.ok) return false;
+        const metadata = result.document.dataExtras[core.WE01_CANON_KEY];
+        if (!core.validEditionMetadata(metadata,witness.descriptor.syncedPocketId)
+            || metadata.units.length !== result.document.nodes.length
+            || !result.document.nodes.every(node => metadata.units.some(row => row.nodeId === node.id))
+            || logical.canonical(metadata).bytes !== logical.canonical(witness.canonBinding).bytes) return false;
+        const projected = {...result.document,dataExtras:{...result.document.dataExtras}};
+        delete projected.dataExtras[core.WE01_CANON_KEY];
+        const canonical = logical.canonical(projected);
+        return canonical.ok && (expectedBytes === null || expectedBytes === canonical.bytes)
+          && await fingerprint(canonical.bytes) === witness.targetFingerprint;
+      } catch (_error) { return false; }
+    }
+
+    async function proveAndAcceptAuthoritative(durable, witness, expectedBytes = null, exactReceipt = null) {
       const current = currentPrivate();
       if (!current || !witness.descriptor) return false;
       const candidateHead = safeHead({ schema: HEAD_SCHEMA,
         revision: witness.expectedHead.revision + 1,
         sealRef: witness.descriptor.candidateSealStorageRef });
       if (!candidateHead) return false;
+      const restricted = witness.schema === WE01_SAVE_SCHEMA;
+      if (restricted && (!exactReceipt || exactReceipt.status !== "committed"
+        || exactReceipt.operationId !== witness.operationId || exactReceipt.changeDigest !== witness.changeDigest
+        || exactReceipt.syncedPocketId !== witness.descriptor.syncedPocketId
+        || !sameHead(exactReceipt.head,candidateHead))) return false;
       const opened = await freshOpen();
       const hasSemanticFingerprint = Object.prototype.hasOwnProperty.call(
         witness.descriptor, "semanticFingerprint"
       );
-      const proved = hasSemanticFingerprint
-        ? proveBoundedCommittedCandidate(opened, candidateHead, witness)
-        : await proveOpened(opened, candidateHead, witness.targetFingerprint, expectedBytes);
+      const proved = restricted ? await proveRestrictedOpened(opened,candidateHead,witness,expectedBytes)
+        : hasSemanticFingerprint
+          ? proveBoundedCommittedCandidate(opened, candidateHead, witness)
+          : await proveOpened(opened, candidateHead, witness.targetFingerprint, expectedBytes);
       if (!proved || !base.isSyncedOwnerSaveSessionCurrent(current.session)) return false;
       const receipt = witness.deleteContinuity && witness.deleteRetention
         ? freeze({ schema: DELETE_RECEIPT_SCHEMA, syncedPocketId: currentPrivate()?.owner.syncedPocketId,
@@ -1328,12 +1400,60 @@ into a user-facing failure.
       return true;
     }
 
+    async function completeRestrictedSave(durableInput, expectedBytes, callState) {
+      let durable = durableInput, witness = durable?.saveWitness;
+      const current = currentPrivate(), service = options?.objectHeadService;
+      if (!current || !witness || witness.schema !== WE01_SAVE_SCHEMA || !starlingSteady(durable.authority)
+          || typeof service?.settleWorkingEdition !== "function" || typeof service?.readWorkingEditionReceipt !== "function")
+        return false;
+      if (!witness.descriptor) {
+        const prepared = await prepareAuthoritativeDescriptor(witness,durable,durable.authority);
+        if (!prepared) return false;
+        witness = freeze({...witness,...prepared,phase:"prepared",casMayHaveRun:false});
+        durable = await persistAuthoritativeWitness(durable,witness);
+        if (!durable) return false;
+      }
+      if (await restrictedChangeDigest(witness,witness.descriptor) !== witness.changeDigest) return false;
+      const request = freeze({apiVersion:1,operationId:witness.operationId,
+        syncedPocketId:witness.descriptor.syncedPocketId,expectedHead:witness.expectedHead,
+        candidateSealStorageRef:witness.descriptor.candidateSealStorageRef,
+        expectedAuthorityRevision:witness.authorityRevision,changeDigest:witness.changeDigest});
+      if (!witness.casMayHaveRun) {
+        if (callState.casAttempted) return false;
+        const coordinator = global.PocketStarlingDurablePublication?.createCoordinator?.({
+          objectHeadService:service,operationIdFactory:options.operationIdFactory});
+        if (!coordinator) return false;
+        try { await coordinator.ensureObjects(witness.descriptor); }
+        catch (_error) { return false; }
+        witness = freeze({...witness,phase:"cas-ambiguous",casMayHaveRun:true});
+        durable = await persistAuthoritativeWitness(durable,witness);
+        if (!durable || !base.isSyncedOwnerSaveSessionCurrent(current.session)) return false;
+        callState.casAttempted = true;
+        try { await service.settleWorkingEdition(request); } catch (_error) {}
+      }
+      if (!base.isSyncedOwnerSaveSessionCurrent(current.session)) return false;
+      let receipt;
+      try { receipt = await service.readWorkingEditionReceipt(request); } catch (_error) { return false; }
+      if (!base.isSyncedOwnerSaveSessionCurrent(current.session)) return false;
+      if (receipt?.operationId !== witness.operationId || receipt.changeDigest !== witness.changeDigest
+          || receipt.syncedPocketId !== request.syncedPocketId) return false;
+      if (receipt.status === "conflict") {
+        await persistAuthoritativeWitness(durable,freeze({...witness,phase:"conflict",casMayHaveRun:true}));
+        return false;
+      }
+      if (receipt.status !== "committed") return false;
+      return proveAndAcceptAuthoritative(durable,witness,expectedBytes,receipt);
+    }
+
     async function completeAuthoritativeSave(durableInput, expectedBytes = null,
       callState = { casAttempted: false }) {
       let durable = durableInput;
       let witness = durable?.saveWitness;
       const current = currentPrivate();
       if (!current || !witness || !starlingSteady(durable.authority)) return false;
+      const restricted = await workingEditionMode();
+      if (restricted === null || restricted !== (witness.schema === WE01_SAVE_SCHEMA)) return false;
+      if (restricted) return completeRestrictedSave(durable,expectedBytes,callState);
       if (!witness.descriptor) {
         const prepared = await prepareAuthoritativeDescriptor(witness, durable, durable.authority);
         if (!prepared) return false;
@@ -1422,7 +1542,16 @@ into a user-facing failure.
       const targetFingerprint = canonical && await fingerprint(canonical.bytes);
       if (!canonical || !targetFingerprint) return failure("starling-save-preparation-invalid");
       const continuity = resolveDeleteContinuity(preparation);
-      let witness = freeze({ schema: SAVE_SCHEMA, authorityRevision: authority.authorityRevision,
+      const restricted = await workingEditionMode();
+      if (restricted === null) return failure("starling-save-unsettled");
+      const core = global.PocketStarlingLogicalEditShadow;
+      const changeId = restricted ? core?.reserveWorkingEditionChange() : null;
+      const operationId = restricted ? nextOperationId("we01-save") : null;
+      if (restricted && (!changeId || !operationId || continuity
+        || Object.hasOwn(canonical.document.dataExtras,core.WE01_CANON_KEY))) return failure("starling-save-preparation-invalid");
+      let witness = freeze({ schema: restricted ? WE01_SAVE_SCHEMA : SAVE_SCHEMA,
+        ...(restricted ? {changeId,operationId,changeDigest:null,canonBinding:null} : {}),
+        authorityRevision: authority.authorityRevision,
         expectedHead: source.head, ceiling: preparation.ceiling, operations: preparation.operations,
         preservationProjection: preparation.preservationProjection, targetFingerprint,
         descriptor: null, phase: "captured", casMayHaveRun: false,
@@ -1434,8 +1563,7 @@ into a user-facing failure.
       }
       const prepared = await prepareAuthoritativeDescriptor(witness, local, authority);
       if (!prepared) return failure("starling-save-unsettled");
-      witness = freeze({ ...witness, descriptor: prepared.descriptor,
-        deleteRetention: prepared.deleteRetention, phase: "prepared" });
+      witness = freeze({ ...witness, ...prepared, phase: "prepared" });
       local = await persistAuthoritativeWitness(local, witness);
       if (!local) return failure("starling-save-local-confirmation-unsettled");
       const committed = await completeAuthoritativeSave(local, canonical.bytes, { casAttempted: false });
@@ -1568,16 +1696,22 @@ into a user-facing failure.
       return base.getStarlingBootstrapState();
     }
 
-    async function rebuildStarlingReentry(authority) {
+    async function rebuildStarlingReentry(authority, expectedWorkingEditionHead = null) {
       const current = currentPrivate();
       if (!current || !starlingSteady(authority)
           || current.owner.record.remote?.confirmedRevision !== authority.rollbackRevision
           || current.owner.record.remote?.pending !== null || current.owner.record.remote?.conflict !== null
           || current.owner.record.content?.context?.revision !== authority.rollbackRevision) return false;
-      const prior = await readDurableStateSnapshot();
+      let prior = await readDurableStateSnapshot();
       if (!prior) return false;
-      // Opening a remote snapshot is not settlement of local protected work.
-      // In particular, do not erase an unresolved or possibly-sent Save.
+      const restricted = await workingEditionMode();
+      if (restricted === null || restricted !== (expectedWorkingEditionHead !== null)) return false;
+      if (restricted && prior.plain?.saveWitness?.schema === WE01_SAVE_SCHEMA
+          && prior.plain.saveWitness.casMayHaveRun) {
+        if (!await completeRestrictedSave(prior.plain,null,{casAttempted:true})) return false;
+        prior = await readDurableStateSnapshot();
+        if (!prior) return false;
+      }
       if (prior.plain?.saveWitness || prior.plain?.switchWitness || prior.plain?.migration) return false;
       const historicalReceipt = prior.plain?.acceptedDeleteReceipt || null;
       if (historicalReceipt && (prior.plain.authority?.authorityRevision !== authority.authorityRevision
@@ -1588,9 +1722,20 @@ into a user-facing failure.
       const logical = global.PocketStarlingObjectSealShadow;
       if (!opened || opened.outcome !== "opened" || !opened.session || !safeHead(opened.head)
           || !materialize || typeof materialize.materializeAccepted !== "function"
-          || !logical || typeof logical.canonical !== "function") return false;
+          || !logical || typeof logical.canonical !== "function"
+          || (restricted && !sameHead(opened.head,expectedWorkingEditionHead))) return false;
       try {
         const materialized = await materialize.materializeAccepted(opened.session);
+        if (restricted) {
+          const core = global.PocketStarlingLogicalEditShadow;
+          const metadata = materialized?.document?.dataExtras?.[core?.WE01_CANON_KEY];
+          if (!materialized?.ok || !core || (opened.head.revision === 1
+            ? materialized.document.nodes.length !== 0 || metadata !== undefined
+            : !core.validEditionMetadata(metadata,current.owner.syncedPocketId)
+              || metadata.lastChange.originalHead.revision + 1 !== opened.head.revision
+              || metadata.units.length !== materialized.document.nodes.length
+              || !materialized.document.nodes.every(node=>metadata.units.some(row=>row.nodeId===node.id)))) return false;
+        }
         const canonical = materialized?.ok === true && materialized.document
           ? logical.canonical(materialized.document) : null;
         if (!canonical || canonical.ok !== true || typeof canonical.bytes !== "string") return false;
@@ -1613,7 +1758,12 @@ into a user-facing failure.
     }
 
     async function adoptSyncedOwner(input) {
-      const result = await base.adoptSyncedOwner(input);
+      const expectedWorkingEditionHead = input?.workingEditionHead ?? null;
+      const baseInput = expectedWorkingEditionHead === null ? input
+        : {syncedPocketId:input.syncedPocketId,masterKey:input.masterKey};
+      if (expectedWorkingEditionHead !== null && !safeHead(expectedWorkingEditionHead))
+        return failure("starling-reentry-required");
+      const result = await base.adoptSyncedOwner(baseInput);
       if (result?.ok !== true) return result;
       clearPrivate();
       if (!await capturePrivateOwner()) {
@@ -1629,7 +1779,7 @@ into a user-facing failure.
         return failure("authority-state-unavailable");
       }
       if (wholeSteady(authority)) return result;
-      if (!starlingSteady(authority) || !await rebuildStarlingReentry(authority)) {
+      if (!starlingSteady(authority) || !await rebuildStarlingReentry(authority,expectedWorkingEditionHead)) {
         try { base.releaseSyncedOwner(); } catch (_error) {}
         clearPrivate();
         return failure("starling-reentry-required");

@@ -413,3 +413,206 @@ test("WE01 diagnostic: actual connected root capture, cancel, child connection, 
   assert.deepEqual(await protectedCustodyFingerprint(a.page, activated.pocket), pendingCustody);
   assert.deepEqual(await sqlState(sql, activated.pocket), h5);
 });
+
+
+// Restricted WE01 actual-product witness. This is additional to the unchanged
+// legacy diagnostic above. No fixtures or SQL writes into the authority ledger:
+// create via actual product, observe through an independent SQL connection.
+async function createRestrictedOwner(page) {
+  return page.evaluate(async () => {
+    const directory = await navigator.storage.getDirectory();
+    window.showSaveFilePicker = () => directory.getFileHandle("we01-fictional-recovery.json",{create:true});
+    const original = navigator.credentials.create;
+    let prf = null;
+    navigator.credentials.create = async function(options) {
+      const credential = await original.call(this,options);
+      const output = credential?.getClientExtensionResults().prf?.results?.first;
+      if (output) prf = {id:credential.id,salt:Array.from(new Uint8Array(options.publicKey.extensions.prf.eval.first)),
+        output:Array.from(new Uint8Array(output))};
+      return credential;
+    };
+    try {
+      let result = await PocketSyncActiveIntegration.startOwnerlessFirstCreate({accountPath:"new-account"});
+      if (!result.ok || !result.activationId) throw new Error("Ownerless start: " + result.reason);
+      const activationId = result.activationId;
+      const visited = new Set();
+      for (let step=0;step<10 && result.stage !== "adopted";step++) {
+        if (!result.ok || result.activationId !== activationId || visited.has(result.stage))
+          throw new Error("Ownerless continuation not advancing: " + result.reason);
+        visited.add(result.stage);
+        result = await PocketSyncActiveIntegration.continueOwnerlessFirstCreate({activationId});
+      }
+      if (!result.ok || result.stage !== "adopted" || result.adopted !== true)
+        throw new Error("Ownerless adoption incomplete: " + result.reason);
+      return {pocket:result.syncedPocketId,prf};
+    } finally { navigator.credentials.create = original; }
+  });
+}
+
+async function readRestrictedCanon(page,pocket) {
+  // Independent accepted-content read, not the Save controller's cached state.
+  return page.evaluate(async (id) => {
+    await PocketSyncDeviceStore.open();
+    const record = await PocketSyncDeviceStore.readPocket(id);
+    const bundle = await PocketSyncCrypto.openMasterKeyBundle(record.deviceEnvelope.record,
+      record.deviceWrappingKey,record.deviceEnvelope.context,[],{semanticAuthority:true});
+    const transport = PocketSyncRemoteClient.createBrowserJsonTransport({serviceRoot:"/pocket-sync/v1"});
+    const service = PocketSyncRemoteClient.createObjectHeadService({transport});
+    const opened = await PocketStarlingRemoteOpenShadow.createRemoteOpener({
+      objectHeadService:service,operationIdFactory:()=>crypto.randomUUID()
+    }).openRemote({masterKey:bundle.masterKey,context:{syncedPocketId:id},semanticAuthority:bundle.semanticAuthority});
+    if (opened.outcome !== "opened") throw new Error("Independent Canon open failed");
+    const result = await PocketStarlingMaterializeShadow.materializeAccepted(opened.session);
+    const value = result.document?.dataExtras?.[PocketStarlingLogicalEditShadow.WE01_CANON_KEY];
+    if (!result.ok || !PocketStarlingLogicalEditShadow.validEditionMetadata(value,id))
+      throw new Error("Canonical provenance missing");
+    return {head:opened.head,metadata:value,nodes:result.document.nodes.map(({id,parentId,label})=>({id,parentId,label}))};
+  },pocket);
+}
+async function observeRestrictedReceipt(sql,pocket,request) {
+  const result = await sql.query("SELECT record FROM public.pocket_sync_records WHERE collection='operations' AND record->>'syncedPocketId'=$1 AND record->>'operationId'=$2",[pocket,request.operationId]);
+  assert.equal(result.rows.length,1);
+  const r = result.rows[0].record;
+  assert.equal(r.kind,"pocket.sync.starling-head-operation");
+  assert.equal(r.result.status,"committed");
+  assert.equal(r.result.head.revision,request.expectedHead.revision+1);
+  assert.equal(r.result.head.sealRef,request.candidateSealStorageRef);
+  const {createHash} = require("node:crypto");
+  const digest = createHash("sha256").update(JSON.stringify(["pocket.sync.starling-head-operation.v1",
+    r.accountId,pocket,request.operationId,request.expectedHead.schema,request.expectedHead.revision,
+    request.expectedHead.sealRef,request.candidateSealStorageRef,request.expectedAuthorityRevision,request.changeDigest]),"utf8").digest("hex");
+  assert.equal(r.requestDigest,digest);
+  return r.result.head;
+}
+
+test("WE01 restricted new owner: permanent identity, atomic receipt, independent reopen and receipt withdrawal", {timeout:180000}, async t => {
+  const db = new URL(process.env.POCKET_SYNC_DATABASE_URL);
+  assert.ok(["localhost","127.0.0.1"].includes(db.hostname) && db.pathname === "/pocket_we01_research");
+  const sql = new Pool({connectionString:db.href});
+  const server = https.createServer({cert:fs.readFileSync(process.env.POCKET_P382_CERT),key:fs.readFileSync(process.env.POCKET_P382_KEY)});
+  let application,browser,prf;
+  t.after(async()=>{prf?.output.fill(0);try{await browser?.close();}finally{
+    if(server.listening)await new Promise(resolve=>server.close(resolve));
+    try{await application?.close();}finally{await sql.end();}
+  }});
+  const {rows:[version]}=await sql.query("SELECT version()");
+  assert.match(version.version,/^PostgreSQL 18\./);
+  server.listen(0,"127.0.0.1");await once(server,"listening");
+  const origin=`https://localhost:${server.address().port}`;
+  const policyId="we01-fictional-"+require("node:crypto").randomUUID();
+  application=createSyncServerApplication({trustedOrigin:origin,rpId:"localhost",rpName:"WE01 fictional research",
+    serviceRoot:SERVICE_ROOT,postgres:{connectionString:db.href},credentialAlgorithms:[-7],
+    ceremonyLifetimeMs:300000,sessionLifetimeMs:2592000000,recoveryProofVerifier:createUnavailableRecoveryProofVerifier(),
+    workingEditionPolicy:{schema:"pocket.working-edition.fictional-owner.v1",policyId,expiresAt:new Date(Date.now()+3600000).toISOString()}});
+  await application.preflight();
+  server.on("request",createProductionIntegrationHandler({application,browserRoot:ROOT,serviceRoot:SERVICE_ROOT}));
+  browser=await chromium.launch({executablePath:process.env.CHROME_BIN,headless:true,args:["--disable-dev-shm-usage"]});
+  const a=await openBrowser(browser,origin);
+  const created=await createRestrictedOwner(a.page);prf=created.prf;
+  assert.ok(prf?.output.length===32);
+  const pocket=created.pocket;
+  const {rows:[initial]}=await sql.query("SELECT record FROM public.pocket_sync_records WHERE collection='pockets' AND record_key=$1",[pocket]);
+  assert.equal(initial.record.workingEdition.policyId,policyId);
+  assert.equal(initial.record.workingEdition.stage,"setup");
+  assert.equal(initial.record.revision,1);
+  assert.deepEqual(await contents(a.page),[]);
+  const root=await beginRootCapture(a.page);
+  await typeAndCommit(a.page,root,"Call electrician.");
+  const child=await a.page.evaluate(id=>{insertChildUnder(id);return state.inlineEdit.id;},root);
+  await typeAndCommit(a.page,child,"Ask about downstairs lighting.");
+  const save=async client=>{
+    const start=client.responses.length;
+    const result=await client.page.evaluate(async()=>{const r=await exportTree({returnDetails:true,downloadFallback:false});return {ok:r.ok,dirty:hasPocketUnsavedChanges()};});
+    assert.deepEqual(result,{ok:true,dirty:false});
+    const calls=client.responses.slice(start);
+    const settlements=calls.filter(x=>x.route===ROUTES.compareAndSetShadowHead&&x.response.request().postDataJSON().workingEdition==="settle");
+    assert.equal(settlements.length,1);
+    const sent=settlements[0].response.request().postDataJSON();
+    const receipt=calls.filter(x=>x.route===ROUTES.readShadowHead&&x.response.request().postDataJSON().workingEdition==="receipt");
+    assert.equal(receipt.length,1);
+    assert.equal((await receipt[0].response.json()).status,"committed");
+    assert.equal(calls.filter(x=>x.route===ROUTES.conditionalUpload).length,0);
+    const head=await observeRestrictedReceipt(sql,pocket,sent);
+    return {sent,head};
+  };
+  const first=await save(a);
+  const canonA=await readRestrictedCanon(a.page,pocket);
+  assert.deepEqual(canonA.head,first.head);
+  const rootA=canonA.metadata.units.find(x=>x.nodeId===root);
+  const childA=canonA.metadata.units.find(x=>x.nodeId===child);
+  assert.ok(rootA.unitId!==root&&childA.unitId!==child&&rootA.unitId!==childA.unitId);
+  assert.equal(canonA.nodes.find(x=>x.id===child).parentId,root);
+  const b=await openBrowser(browser,origin);
+  assert.equal(await deviceId(b.page,pocket),null);
+  assert.equal((await openWithSyncedFixturePasskey(b,a,prf)).ok,true);
+  const canonB=await readRestrictedCanon(b.page,pocket);
+  assert.deepEqual(canonB,canonA);
+  await b.page.evaluate(id=>{state.selectedId=id;renameSelected();},root);
+  await typeAndCommit(b.page,root,"Email electrician.");
+  const second=await save(b);
+  const canonC=await readRestrictedCanon(b.page,pocket);
+  const rootC=canonC.metadata.units.find(x=>x.nodeId===root);
+  assert.equal(rootC.unitId,rootA.unitId);
+  assert.notEqual(rootC.versionId,rootA.versionId);
+  assert.deepEqual(canonC.metadata.units.find(x=>x.nodeId===child),childA);
+  assert.notEqual(first.sent.operationId,second.sent.operationId);
+  assert.notEqual(canonC.metadata.lastChange.changeId,canonA.metadata.lastChange.changeId);
+  // Genuine committed operation with dropped HTTP acknowledgement and
+  // unavailable receipt. Open must recover the exact receipt, not resubmit.
+  const casUrl=origin+SERVICE_ROOT+ROUTES.compareAndSetShadowHead;
+  const readUrl=origin+SERVICE_ROOT+ROUTES.readShadowHead;
+  let lostRequest=null,settleCount=0;
+  const dropAck=async route=>{
+    const request=route.request().postDataJSON();
+    if(request.workingEdition!=="settle")return route.continue();
+    settleCount++;
+    if(settleCount!==1)return route.abort();
+    lostRequest=request;
+    const response=await route.fetch({maxRedirects:0});
+    try{assert.equal(response.status(),200);}finally{await response.dispose();await route.abort();}
+  };
+  const dropReceipt=route=>route.request().postDataJSON().workingEdition==="receipt"?route.abort():route.continue();
+  await b.page.evaluate(id=>{state.selectedId=id;renameSelected();},root);
+  await typeAndCommit(b.page,root,"Message electrician.");
+  await b.page.route(casUrl,dropAck);
+  await b.page.route(readUrl,dropReceipt);
+  let unsettled;
+  try{
+    unsettled=await b.page.evaluate(async()=>{const r=await exportTree({returnDetails:true,downloadFallback:false});return {ok:r.ok,dirty:hasPocketUnsavedChanges()};});
+  }finally{await b.page.unroute(casUrl,dropAck);await b.page.unroute(readUrl,dropReceipt);}
+  assert.equal(settleCount,1);
+  assert.deepEqual(unsettled,{ok:false,dirty:true});
+  const committed=await observeRestrictedReceipt(sql,pocket,lostRequest);
+  const pending=await protectedCustodyFingerprint(b.page,pocket);
+  const recoveryStart=b.responses.length;
+  await b.page.reload();
+  const recovered=await b.page.evaluate(()=>PocketSyncActiveIntegration.openExisting());
+  assert.equal(recovered.ok,true);
+  const recoveryCalls=b.responses.slice(recoveryStart);
+  assert.equal(recoveryCalls.filter(x=>x.route===ROUTES.compareAndSetShadowHead||x.route===ROUTES.conditionalUpload).length,0);
+  const recoveryReceipts=recoveryCalls.filter(x=>x.route===ROUTES.readShadowHead&&x.response.request().postDataJSON().workingEdition==="receipt");
+  assert.equal(recoveryReceipts.length,1);
+  assert.equal(recoveryReceipts[0].response.request().postDataJSON().operationId,lostRequest.operationId);
+  assert.equal((await recoveryReceipts[0].response.json()).status,"committed");
+  assert.ok((await protectedCustodyFingerprint(b.page,pocket)).revision>pending.revision);
+  const recoveredCanon=await readRestrictedCanon(b.page,pocket);
+  assert.deepEqual(recoveredCanon.head,committed);
+  assert.equal(recoveredCanon.nodes.find(x=>x.id===root).label,"Message electrician.");
+  assert.equal(recoveredCanon.metadata.units.find(x=>x.nodeId===root).unitId,rootA.unitId);
+
+  await application.withdrawWorkingEdition({accountId:initial.record.accountId,syncedPocketId:pocket,right:"receipt"});
+  const before=await sqlState(sql,pocket);
+  await b.page.evaluate(id=>{state.selectedId=id;renameSelected();},root);
+  await typeAndCommit(b.page,root,"Phone electrician.");
+  const uncertain=await b.page.evaluate(async()=>{const r=await exportTree({returnDetails:true,downloadFallback:false});return {ok:r.ok,dirty:hasPocketUnsavedChanges()};});
+  assert.deepEqual(uncertain,{ok:false,dirty:true});
+  const after=await sqlState(sql,pocket);
+  assert.equal(after.revision,before.revision+1);
+  const retained=await protectedCustodyFingerprint(b.page,pocket);
+  assert.ok(retained);
+  await b.page.reload();
+  const refused=await b.page.evaluate(()=>PocketSyncActiveIntegration.openExisting());
+  assert.equal(refused.ok,false);
+  assert.deepEqual(await protectedCustodyFingerprint(b.page,pocket),retained);
+  assert.deepEqual(await sqlState(sql,pocket),after);
+});

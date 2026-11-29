@@ -234,7 +234,7 @@
     } catch (_error) { return null; }
   }
 
-  function starlingPayload(document) {
+  function starlingPayload(document, restricted = false, pocketId = null, head = null) {
     if (!object(document) || typeof document.schema !== "string" || !document.schema
         || typeof document.writtenAt !== "string" || !document.writtenAt
         || !Array.isArray(document.nodes) || !Array.isArray(document.tombstones)
@@ -245,6 +245,18 @@
       tombstones = JSON.parse(JSON.stringify(document.tombstones));
       rootExtras = JSON.parse(JSON.stringify(document.rootExtras));
       dataExtras = JSON.parse(JSON.stringify(document.dataExtras));
+      if (restricted) {
+        const core = global.PocketStarlingLogicalEditShadow;
+        if (!core || !head) return null;
+        const metadata = dataExtras[core.WE01_CANON_KEY];
+        if (head.revision === 1) {
+          if (nodes.length !== 0 || metadata !== undefined || tombstones.length) return null;
+        } else if (!core.validEditionMetadata(metadata,pocketId)
+            || metadata.lastChange.originalHead.revision + 1 !== head.revision
+            || metadata.units.length !== nodes.length
+            || !nodes.every(node=>metadata.units.some(row=>row.nodeId===node.id))) return null;
+        delete dataExtras[core.WE01_CANON_KEY];
+      }
     } catch (_error) { return null; }
     return {
       ...rootExtras,
@@ -301,12 +313,20 @@
     let materialized;
     try { materialized = await materialize.materializeAccepted(opened.session); }
     catch (_error) { return null; }
-    const payload = materialized?.ok === true ? starlingPayload(materialized.document) : null;
+    let restricted = false;
+    if (typeof config.objectHeadService.workingEditionMode === "function") {
+      try { restricted = await config.objectHeadService.workingEditionMode({apiVersion:1,
+        operationId:randomId(config),syncedPocketId}); }
+      catch (_error) { return null; }
+      if (typeof restricted !== "boolean") return null;
+    }
+    const payload = materialized?.ok === true
+      ? starlingPayload(materialized.document,restricted,syncedPocketId,opened.head) : null;
     if (!payload || dependencies.validatePayload(payload) !== true) return null;
     const rollback = await readRollbackContent(config, syncedPocketId, authority.rollbackRevision);
     if (!rollback) return null;
     return freeze({ kind: "starling", payload, content: rollback.content,
-      revision: rollback.revision, head: opened.head, authorityRevision: authority.authorityRevision });
+      revision: rollback.revision, head: opened.head, authorityRevision: authority.authorityRevision, restricted });
   }
 
   async function selectCurrent(config, syncedPocketId, masterKey, semanticAuthority, dependencies, captured) {
@@ -479,7 +499,8 @@
     if (dependencies.isTargetCurrent() !== true) return fail("additional-device-target-stale");
     const completedAdopter = dependencies.adoptCompletedOpenedPocket || dependencies.adoptOpenedPocket;
     const adopted = await completedAdopter({ syncedPocketId, masterKey, payload: latest.payload,
-      confirmedRemoteRevision: latest.revision, target: captured });
+      confirmedRemoteRevision: latest.revision, target: captured,
+      ...(latest.restricted === true ? {workingEditionHead:latest.head} : {}) });
     if (adopted === true || adopted?.ok === true) {
       return freeze({ ok: true, reason: "synced-pocket-opened", confirmedRemoteRevision: latest.revision });
     }
@@ -702,7 +723,8 @@
       if (dependencies.isTargetCurrent() !== true) return fail("additional-device-target-stale");
       const adopted = await dependencies.adoptOpenedPocket({ syncedPocketId: discovery.syncedPocketId,
         masterKey: durableBundle.masterKey, payload: latest.payload,
-        confirmedRemoteRevision: latest.revision, target: captured });
+        confirmedRemoteRevision: latest.revision, target: captured,
+      ...(latest.restricted === true ? {workingEditionHead:latest.head} : {}) });
       if (adopted === true || adopted?.ok === true) {
         return freeze({ ok: true, reason: "synced-pocket-opened", confirmedRemoteRevision: latest.revision });
       }

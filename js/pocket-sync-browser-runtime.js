@@ -642,6 +642,18 @@
           loadedStateOptions: { skipLocalSafetyCheck: true },
         } : {}),
         canContinue: () => additionalTargetReplaceable(input.target, discardTarget) });
+      if (!localRollback && input.workingEditionHead) {
+        const adopted = await syncedOwnerController.adoptSyncedOwner({
+          syncedPocketId:input.syncedPocketId,masterKey:input.masterKey,workingEditionHead:input.workingEditionHead,
+        });
+        if (!adopted?.ok) return frozen({ok:false});
+        const committed = commitOpenedPayload();
+        if (!committed?.ok || boundary.installSyncedOwnerForSave(syncedOwnerController) !== true) {
+          try { syncedOwnerController.releaseSyncedOwner(); } catch (_error) {}
+          return frozen({ok:false, ...(committed?.ok ? {partialState:"visible-payload-committed-detached"} : {})});
+        }
+        return frozen({ok:true});
+      }
       if (!localRollback) {
         const committed = commitOpenedPayload();
         if (!committed?.ok) {
@@ -660,6 +672,7 @@
       }
       const adopted = await syncedOwnerController.adoptSyncedOwner({
         syncedPocketId: input.syncedPocketId, masterKey: input.masterKey,
+        ...(input.workingEditionHead ? {workingEditionHead:input.workingEditionHead} : {}),
       });
       if (!adopted?.ok) return frozen({ ok: false });
       const committed = commitOpenedPayload();

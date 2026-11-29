@@ -1328,7 +1328,11 @@ without adding UI, a live synced owner, background work, or deployment state.
       }
       let response;
       try {
-        response = await checked(execution, config.contentService.conditionalUpload({
+        const newEmpty = execution.draft.activationMode === "ownerless-first-create"
+          && execution.draft.accountPath === "new-account";
+        const upload = newEmpty && typeof config.contentService.conditionalUploadNewEmptyOwnerless === "function"
+          ? config.contentService.conditionalUploadNewEmptyOwnerless : config.contentService.conditionalUpload;
+        response = await checked(execution, upload.call(config.contentService, {
           apiVersion: 1,
           syncedPocketId: execution.draft.syncedPocketId,
           expectedRevision: 0,

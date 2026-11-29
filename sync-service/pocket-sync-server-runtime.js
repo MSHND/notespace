@@ -87,7 +87,18 @@ function validateRecoveryProofVerifier(value) {
 }
 
 function validateConfiguration(value) {
-  exactObject(value, CONFIG_FIELDS);
+  const fields = value && Object.hasOwn(value, "workingEditionPolicy")
+    ? [...CONFIG_FIELDS, "workingEditionPolicy"] : CONFIG_FIELDS;
+  exactObject(value, fields);
+  if (Object.hasOwn(value, "workingEditionPolicy")) {
+    const policy = exactObject(value.workingEditionPolicy, ["schema", "policyId", "expiresAt"]);
+    const db = new URL(value.postgres.connectionString);
+    if (policy.schema !== "pocket.working-edition.fictional-owner.v1"
+      || new URL(value.trustedOrigin).hostname !== "localhost" || value.rpId !== "localhost"
+      || !["localhost", "127.0.0.1"].includes(db.hostname) || db.pathname !== "/pocket_we01_research"
+      || typeof policy.policyId !== "string" || !policy.policyId || !Number.isFinite(Date.parse(policy.expiresAt)))
+      throw runtimeError();
+  }
   if (typeof value.trustedOrigin !== "string"
       || typeof value.rpId !== "string"
       || typeof value.rpName !== "string"
@@ -107,6 +118,8 @@ function validateConfiguration(value) {
     ceremonyLifetimeMs: value.ceremonyLifetimeMs,
     sessionLifetimeMs: value.sessionLifetimeMs,
     recoveryProofVerifier: validateRecoveryProofVerifier(value.recoveryProofVerifier),
+    ...(Object.hasOwn(value, "workingEditionPolicy")
+      ? {workingEditionPolicy: Object.freeze({...value.workingEditionPolicy})} : {}),
   });
 }
 
@@ -212,6 +225,7 @@ function createSyncServerApplication(configuration) {
     credentialAlgorithms: config.credentialAlgorithms,
     ceremonyLifetimeMs: config.ceremonyLifetimeMs,
     sessionLifetimeMs: config.sessionLifetimeMs,
+    ...(config.workingEditionPolicy ? {workingEditionPolicy: config.workingEditionPolicy} : {}),
   });
   const adapter = createHttpAdapter({
     core,
@@ -248,7 +262,10 @@ function createSyncServerApplication(configuration) {
     return shutdown;
   }
 
-  return Object.freeze({ handle, preflight, close });
+  const application = {handle, preflight, close};
+  if (config.workingEditionPolicy) Object.defineProperty(application, "withdrawWorkingEdition",
+    {value: core.withdrawWorkingEdition});
+  return Object.freeze(application);
 }
 
 function createSyncServerRuntime(configuration, suppliedListenerTls = null) {

@@ -343,7 +343,7 @@ function createPostgresStore(options) {
       },
     });
     Object.defineProperty(transaction, "settleHeadOperation", {
-      value(input) {
+      value(input, beforeAdmission = null) {
         return start(async () => {
           assertActive();
           if (mode !== "readwrite") throw storeError("store-readonly-write");
@@ -353,7 +353,7 @@ function createPostgresStore(options) {
           }
           headSettlementStarted = true;
           try {
-            return await settleHeadOperationInTransaction(query, input);
+            return await settleHeadOperationInTransaction(query, input, beforeAdmission);
           } catch (error) {
             // Even if the outer callback observes and swallows the failure,
             // a partially completed Head/receipt sequence must roll back.

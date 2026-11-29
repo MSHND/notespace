@@ -1365,6 +1365,13 @@ persisting session state, retrying work, or changing a Pocket owner.
     }
 
     const service = { readRevision, downloadEncryptedRecord, conditionalUpload };
+    Object.defineProperty(service, "conditionalUploadNewEmptyOwnerless", {value: async input => {
+      const request = validateConditionalUploadRequest(input, contract);
+      if (request.expectedRevision !== 0) throw remoteError("remote-request-invalid");
+      const result = validateTransportResult(await callTransport(remote, "conditionalUpload",
+        frozen({...request, workingEditionSource: "new-empty-ownerless"})), [200, 409]);
+      return validateConditionalUploadResponse(result.status, result.body, request);
+    }});
     if (typeof transport.preflightRequest === "function") {
       service.preflightConditionalUpload = function preflightConditionalUpload(input) {
         const request = validateConditionalUploadRequest(input, contract);
@@ -1589,7 +1596,64 @@ persisting session state, retrying work, or changing a Pocket owner.
       if (result.status===409) { const body=exactObject(result.body,["apiVersion","ok","operationId","syncedPocketId","reason","head"],["apiVersion","ok","operationId","syncedPocketId","reason"]); if (body.apiVersion!==1 || body.ok!==false || body.operationId!==request.operationId || body.syncedPocketId!==request.syncedPocketId || !["head-conflict","candidate-object-missing","head-revision-exhausted"].includes(body.reason)) throw remoteError("remote-response-invalid"); return frozen(body); }
       const body=exactObject(result.body,["apiVersion","ok","operationId","syncedPocketId","head"],["apiVersion","ok","operationId","syncedPocketId","head"]), head=validateShadowHead(body.head,"remote-response-invalid"); if (body.apiVersion!==1 || body.ok!==true || body.operationId!==request.operationId || body.syncedPocketId!==request.syncedPocketId || head.revision!==request.expectedHead.revision+1 || head.sealRef!==request.candidateSealStorageRef) throw remoteError("remote-response-invalid"); return frozen({...body,head});
     }
-    return Object.freeze({putOpaqueObject,getOpaqueObject,objectPresence,initialiseShadowHead:(input)=>headCall("initialiseShadowHead",input),readShadowHead:(input)=>headCall("readShadowHead",input,true),compareAndSetShadowHead});
+    const service = {putOpaqueObject,getOpaqueObject,objectPresence,
+      initialiseShadowHead:(input)=>headCall("initialiseShadowHead",input),
+      readShadowHead:(input)=>headCall("readShadowHead",input,true),compareAndSetShadowHead};
+    function settlementInput(input, mode) {
+      const fields = ["apiVersion", "operationId", "syncedPocketId", "expectedHead",
+        "candidateSealStorageRef", "expectedAuthorityRevision", "changeDigest"];
+      const value = validateObjectHeadRequest(input, fields);
+      if (typeof value.changeDigest !== "string" || !/^[a-f0-9]{64}$/.test(value.changeDigest))
+        throw remoteError("remote-request-invalid");
+      return frozen({apiVersion:1, operationId:identifier(value.operationId),
+        syncedPocketId:identifier(value.syncedPocketId), expectedHead:validateShadowHead(value.expectedHead),
+        candidateSealStorageRef:validateObjectRef(value.candidateSealStorageRef),
+        expectedAuthorityRevision:revision(value.expectedAuthorityRevision,1), changeDigest:value.changeDigest,
+        workingEdition:mode});
+    }
+    function bound(body, request) {
+      if (body.apiVersion !== 1 || body.ok !== true || body.operationId !== request.operationId
+          || body.syncedPocketId !== request.syncedPocketId) throw remoteError("remote-response-invalid");
+    }
+    Object.defineProperties(service, {
+      workingEditionMode: {value: async input => {
+        const value = validateObjectHeadRequest(input, ["apiVersion","operationId","syncedPocketId"]);
+        const request = frozen({apiVersion:1, operationId:identifier(value.operationId),
+          syncedPocketId:identifier(value.syncedPocketId), workingEdition:"mode"});
+        const result = validateTransportResult(await callTransport(remote,"readShadowHead",request),[200]);
+        const fields = ["apiVersion","ok","operationId","syncedPocketId","restricted"];
+        const body = exactObject(result.body,fields,fields);
+        bound(body,request);
+        if (typeof body.restricted !== "boolean") throw remoteError("remote-response-invalid");
+        return body.restricted;
+      }},
+      settleWorkingEdition: {value: async input => {
+        const request = settlementInput(input,"settle");
+        const result = validateTransportResult(await callTransport(remote,"compareAndSetShadowHead",request),[200]);
+        const fields = ["apiVersion","ok","operationId","syncedPocketId","processed"];
+        const body = exactObject(result.body,fields,fields);
+        bound(body,request);
+        if (body.processed !== true) throw remoteError("remote-response-invalid");
+        return true;
+      }},
+      readWorkingEditionReceipt: {value: async input => {
+        const request = settlementInput(input,"receipt");
+        const result = validateTransportResult(await callTransport(remote,"readShadowHead",request),[200]);
+        const fields = ["apiVersion","ok","operationId","syncedPocketId","changeDigest","status"];
+        if (result.body?.status === "committed") fields.push("head");
+        const body = exactObject(result.body,fields,fields);
+        bound(body,request);
+        if (body.changeDigest !== request.changeDigest || !["unknown","conflict","committed"].includes(body.status))
+          throw remoteError("remote-response-invalid");
+        if (body.status === "committed") {
+          const head = validateShadowHead(body.head,"remote-response-invalid");
+          if (head.revision !== request.expectedHead.revision + 1 || head.sealRef !== request.candidateSealStorageRef)
+            throw remoteError("remote-response-invalid");
+        }
+        return frozen(body);
+      }},
+    });
+    return Object.freeze(service);
   }
 
   function createPocketDiscoveryService({ transport } = {}) {

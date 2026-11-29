@@ -61,6 +61,8 @@ const FACTORY_FIELDS = Object.freeze([
   "ceremonyLifetimeMs",
   "sessionLifetimeMs",
 ]);
+const WE01_POLICY_SCHEMA = "pocket.working-edition.fictional-owner.v1";
+const WE01_RIGHTS = Object.freeze(["view", "commit", "receipt"]);
 const CONTEXT_FIELDS = Object.freeze([
   "method",
   "origin",
@@ -773,8 +775,12 @@ function validateBeginBody(input, ceremonyType, code = "service-state-invalid") 
 }
 
 function validateStoredRecord(collection, input, key) {
+  const fields = collection === COLLECTIONS.pockets && isObject(input) && Object.hasOwn(input, "workingEdition")
+    ? [...RECORD_FIELDS.pockets, "workingEdition"]
+    : collection === COLLECTIONS.accounts && isObject(input) && Object.hasOwn(input, "workingEditionPolicyId")
+      ? [...RECORD_FIELDS.accounts, "workingEditionPolicyId"] : RECORD_FIELDS[collection];
   if (!COLLECTION_NAMES.includes(collection)
-      || !sameKeys(input, RECORD_FIELDS[collection])) {
+      || !sameKeys(input, fields)) {
     throw serviceError("service-state-invalid", 500);
   }
   if (input.schemaVersion !== POLICY.schemaVersion) {
@@ -795,6 +801,7 @@ function validateStoredRecord(collection, input, key) {
       canonicalBinary(input.prfEvaluationInput, { minimum: 32, maximum: 32 }, "service-state-invalid");
       input.credentialIds.forEach((value) => identifier(value, "service-state-invalid"));
       if (input.syncedPocketId !== null) identifier(input.syncedPocketId, "service-state-invalid");
+      if (Object.hasOwn(input,"workingEditionPolicyId")) identifier(input.workingEditionPolicyId,"service-state-invalid");
       isoTimestamp(input.createdAt);
       break;
     case COLLECTIONS.credentials:
@@ -920,6 +927,16 @@ function validateStoredRecord(collection, input, key) {
       positiveInteger(input.encryptedRecordSize, "service-state-invalid");
       validateEncryptedRecord(input.encryptedRecord, "service-state-invalid");
       isoTimestamp(input.createdAt);
+      if (Object.hasOwn(input, "workingEdition")) {
+        const g = input.workingEdition;
+        if (!sameKeys(g, ["schema", "policyId", "initialOperationId", "expiresAt", "stage", "rights"])
+            || g.schema !== WE01_POLICY_SCHEMA || !["setup", "active"].includes(g.stage)
+            || !sameKeys(g.rights, WE01_RIGHTS) || WE01_RIGHTS.some(right => typeof g.rights[right] !== "boolean"))
+          throw serviceError("service-state-invalid", 500);
+        identifier(g.policyId, "service-state-invalid");
+        identifier(g.initialOperationId, "service-state-invalid");
+        isoTimestamp(g.expiresAt);
+      }
       break;
     case COLLECTIONS.operations: {
       if (input.kind !== "pocket.sync.service-operation"
@@ -1217,7 +1234,15 @@ function validateRpId(rpId, trustedOrigin) {
 }
 
 function validateFactoryConfig(input) {
-  exactObject(input, FACTORY_FIELDS, FACTORY_FIELDS, "service-core-invalid");
+  exactObject(input, [...FACTORY_FIELDS, "workingEditionPolicy"], FACTORY_FIELDS, "service-core-invalid");
+  if (input.workingEditionPolicy !== undefined) {
+    const policy = exactObject(input.workingEditionPolicy, ["schema", "policyId", "expiresAt"],
+      ["schema", "policyId", "expiresAt"], "service-core-invalid");
+    if (policy.schema !== WE01_POLICY_SCHEMA || input.rpId !== "localhost"
+        || new URL(input.trustedOrigin).hostname !== "localhost") throw serviceError("service-core-invalid");
+    identifier(policy.policyId, "service-core-invalid");
+    isoTimestamp(policy.expiresAt);
+  }
   if (!isObject(input.store)
       || !sameKeys(input.store, ["transact"])
       || typeof input.store.transact !== "function"
@@ -1258,6 +1283,7 @@ function validateFactoryConfig(input) {
   return Object.freeze({
     ...input,
     credentialAlgorithms: Object.freeze(input.credentialAlgorithms.slice()),
+    ...(input.workingEditionPolicy ? { workingEditionPolicy: frozen(input.workingEditionPolicy) } : {}),
   });
 }
 
@@ -1510,6 +1536,7 @@ function validateConditionalRequest(input) {
     "logicalChangeId",
     "attemptKind",
     "encryptedRecord",
+    "workingEditionSource",
   ], [
     "apiVersion",
     "syncedPocketId",
@@ -1519,6 +1546,9 @@ function validateConditionalRequest(input) {
     "attemptKind",
     "encryptedRecord",
   ]);
+  if (Object.hasOwn(value, "workingEditionSource") &&
+      (value.workingEditionSource !== "new-empty-ownerless" || value.expectedRevision !== 0))
+    throw serviceError("service-request-invalid");
   if (value.apiVersion !== 1
       || !Number.isSafeInteger(value.expectedRevision)
       || value.expectedRevision < 0
@@ -1534,6 +1564,7 @@ function validateConditionalRequest(input) {
     logicalChangeId: identifier(value.logicalChangeId),
     attemptKind: value.attemptKind,
     encryptedRecord: validateEncryptedRecord(value.encryptedRecord),
+    ...(Object.hasOwn(value, "workingEditionSource") ? { workingEditionSource: value.workingEditionSource } : {}),
   });
 }
 
@@ -1704,6 +1735,7 @@ function validateRotateRecoveryRequest(input) {
 
 function createServiceCore(input) {
   const config = validateFactoryConfig(input);
+  const we01Policy = config.workingEditionPolicy || null;
   const {
     store,
     objectHeadStore,
@@ -1874,10 +1906,12 @@ function createServiceCore(input) {
       && !!authority.adoptionHead;
   }
 
-  async function readRecord(transaction, collection, key) {
+  async function readRecord(transaction, collection, key, locked = false) {
     let raw;
     try {
-      raw = await transactionCall(transaction, "get", [collection, key]);
+      if (locked && typeof transaction.getForUpdate !== "function")
+        throw serviceError("service-core-invalid", 500);
+      raw = await transactionCall(transaction, locked ? "getForUpdate" : "get", [collection, key]);
     } catch (error) {
       throw error;
     }
@@ -1954,6 +1988,7 @@ function createServiceCore(input) {
       request.expectedRevision,
       request.operationId,
       request.logicalChangeId,
+      ...(we01Policy ? [request.workingEditionSource || null] : []),
       [
         request.encryptedRecord.format,
         request.encryptedRecord.version,
@@ -2040,15 +2075,40 @@ function createServiceCore(input) {
     });
   }
 
-  async function requireOwnedPocket(transaction, account, syncedPocketId) {
+  function requireWorkingEditionScope(pocket, purposes, active = false) {
+    const grant = pocket.workingEdition;
+    if (!grant) {
+      // A dedicated fictional environment may never adopt existing legacy data.
+      if (we01Policy) throw serviceError("service-authorisation-failed", 403);
+      return null;
+    }
+    const at = clockMilliseconds();
+    if (!we01Policy || grant.policyId !== we01Policy.policyId
+        || Date.parse(grant.expiresAt) <= at || Date.parse(we01Policy.expiresAt) <= at
+        || (active && grant.stage !== "active")
+        || purposes.some(right => grant.rights[right] !== true))
+      throw serviceError("service-authorisation-failed", 403);
+    return grant;
+  }
+
+  async function requireOwnedPocket(transaction, account, syncedPocketId, purposes = ["view"], locked = false) {
     if (account.syncedPocketId !== syncedPocketId) {
       throw serviceError("service-authorisation-failed", 403);
     }
-    const pocket = await readRecord(transaction, COLLECTIONS.pockets, syncedPocketId);
+    const pocket = await readRecord(transaction, COLLECTIONS.pockets, syncedPocketId, locked);
     if (pocket === null || pocket.accountId !== account.accountId) {
       throw serviceError("service-state-invalid", 500);
     }
+    const grant = requireWorkingEditionScope(pocket, purposes);
+    if (grant && account.workingEditionPolicyId !== grant.policyId)
+      throw serviceError("service-authorisation-failed",403);
     return pocket;
+  }
+
+  async function denyRestrictedRecovery(transaction, account) {
+    const pocket = account.syncedPocketId
+      ? await readRecord(transaction, COLLECTIONS.pockets, account.syncedPocketId) : null;
+    if (we01Policy || pocket?.workingEdition) throw serviceError("service-recovery-unavailable", 404);
   }
 
   async function loadKeySetState(transaction, account, syncedPocketId) {
@@ -2155,11 +2215,11 @@ function createServiceCore(input) {
     return ceremony;
   }
 
-  async function authoriseSession(transaction, sessionId, atMilliseconds) {
+  async function authoriseSession(transaction, sessionId, atMilliseconds, locked = false) {
     if (sessionId === null) {
       throw serviceError("service-authentication-required", 401, { clearSession: false });
     }
-    const session = await readRecord(transaction, COLLECTIONS.sessions, sessionId);
+    const session = await readRecord(transaction, COLLECTIONS.sessions, sessionId, locked);
     if (session === null) {
       throw serviceError("service-session-invalid", 401, { clearSession: true });
     }
@@ -2169,8 +2229,10 @@ function createServiceCore(input) {
     if (Date.parse(session.expiresAt) <= atMilliseconds) {
       throw serviceError("service-session-expired", 401, { clearSession: true });
     }
-    const account = await readRecord(transaction, COLLECTIONS.accounts, session.accountId);
+    const account = await readRecord(transaction, COLLECTIONS.accounts, session.accountId, locked);
     if (account === null) throw serviceError("service-state-invalid", 500);
+    if (locked && Date.parse(session.expiresAt) <= clockMilliseconds())
+      throw serviceError("service-session-expired", 401, { clearSession: true });
     const credentials = await loadAccountCredentials(transaction, account);
     const credential = credentials.find((item) => item.credentialId === session.credentialId);
     if (credential === undefined
@@ -2181,13 +2243,117 @@ function createServiceCore(input) {
     return Object.freeze({ session, account, credential, credentials });
   }
 
-  async function authoriseObjectHead(context, syncedPocketId) {
+  async function authoriseObjectHead(context, syncedPocketId, purposes = ["view"]) {
     const at = clockMilliseconds();
     return transact("readonly", async (transaction) => {
       const { account } = await authoriseSession(transaction, context.sessionId, at);
-      if (account.syncedPocketId !== syncedPocketId) throw serviceError("service-authorisation-failed", 403);
+      await requireOwnedPocket(transaction, account, syncedPocketId, purposes);
       return account;
     });
+  }
+
+  async function scopedObjectHead(context, pocketId, purposes, work) {
+    if (!we01Policy) {
+      await authoriseObjectHead(context, pocketId, purposes);
+      return work();
+    }
+    return withPocketAuthorityLock(pocketId, () => transact("readwrite", async transaction => {
+      const {account, session} = await authoriseSession(transaction, context.sessionId, clockMilliseconds(), true);
+      const pocket = await requireOwnedPocket(transaction, account, pocketId, purposes, true);
+      requireWorkingEditionScope(pocket, purposes);
+      const result = await work();
+      requireWorkingEditionScope(pocket, purposes);
+      if (Date.parse(session.expiresAt) <= clockMilliseconds())
+        throw serviceError("service-session-expired", 401, {clearSession: true});
+      return result;
+    }));
+  }
+
+  function exactSettlementRequest(body, receipt = false) {
+    const fields = ["apiVersion", "operationId", "syncedPocketId", "expectedHead",
+      "candidateSealStorageRef", "expectedAuthorityRevision", "changeDigest", "workingEdition"];
+    const request = validateObjectHeadRequest(body, fields);
+    if (request.workingEdition !== (receipt ? "receipt" : "settle")
+        || !DIGEST_PATTERN.test(request.changeDigest || "")
+        || !Number.isSafeInteger(request.expectedAuthorityRevision) || request.expectedAuthorityRevision < 1
+        || !validateStarlingHead(request.expectedHead))
+      throw serviceError("service-request-invalid");
+    return request;
+  }
+
+  function settlementDigest(accountId, request) {
+    return createHash("sha256").update(JSON.stringify([
+      "pocket.sync.starling-head-operation.v1", accountId, request.syncedPocketId, request.operationId,
+      request.expectedHead.schema, request.expectedHead.revision, request.expectedHead.sealRef,
+      request.candidateSealStorageRef, request.expectedAuthorityRevision, request.changeDigest
+    ]), "utf8").digest("hex");
+  }
+
+  async function settleWorkingEdition(context, body) {
+    const request = exactSettlementRequest(body);
+    return withPocketAuthorityLock(request.syncedPocketId, () => transact("readwrite", async transaction => {
+      const {account, session} = await authoriseSession(transaction, context.sessionId, clockMilliseconds(), true);
+      const pocket = await requireOwnedPocket(transaction, account, request.syncedPocketId, ["commit"], true);
+      if (!requireWorkingEditionScope(pocket, ["commit"], true))
+        throw serviceError("service-authorisation-failed", 403);
+      const authority = await readPersistenceAuthorityRecord(transaction, account, request.syncedPocketId);
+      if (!persistenceAuthorityIsStarlingSteady(authority)
+          || authority.authorityRevision !== request.expectedAuthorityRevision
+          || typeof transaction.settleHeadOperation !== "function")
+        throw serviceError("service-authorisation-failed", 403);
+      const admission = () => {
+        requireWorkingEditionScope(pocket, ["commit"], true);
+        if (Date.parse(session.expiresAt) <= clockMilliseconds())
+          throw serviceError("service-session-expired", 401, {clearSession: true});
+      };
+      admission();
+      await transaction.settleHeadOperation({
+        accountId: account.accountId, syncedPocketId: request.syncedPocketId, operationId: request.operationId,
+        expectedHead: request.expectedHead, candidateSealStorageRef: request.candidateSealStorageRef,
+        expectedAuthorityRevision: request.expectedAuthorityRevision, changeDigest: request.changeDigest
+      }, admission);
+      // This is deliberately only a processed-request acknowledgement, not a
+      // disclosed acceptance outcome. The separate receipt route verifies that right.
+      return frozen({status: 200, body: {apiVersion: 1, ok: true,
+        operationId: request.operationId, syncedPocketId: request.syncedPocketId, processed: true}, session: null});
+    }));
+  }
+
+  async function readWorkingEditionReceipt(context, body) {
+    const request = exactSettlementRequest(body, true);
+    return withPocketAuthorityLock(request.syncedPocketId, () => transact("readwrite", async transaction => {
+      const {account, session} = await authoriseSession(transaction, context.sessionId, clockMilliseconds(), true);
+      const pocket = await requireOwnedPocket(transaction, account, request.syncedPocketId, ["receipt"], true);
+      if (!requireWorkingEditionScope(pocket, ["receipt"], true))
+        throw serviceError("service-authorisation-failed", 403);
+      const raw = await transactionCall(transaction, "get", [COLLECTIONS.operations,
+        operationKey(account.accountId, request.syncedPocketId, request.operationId)]);
+      let outcome = {status: "unknown"};
+      if (raw !== null) {
+        if (!sameKeys(raw, ["kind", "schemaVersion", "storeVersion", "accountId", "syncedPocketId",
+          "operationId", "requestDigest", "result"])
+          || raw.kind !== "pocket.sync.starling-head-operation" || raw.schemaVersion !== 1 || raw.storeVersion !== 1
+          || raw.accountId !== account.accountId || raw.syncedPocketId !== request.syncedPocketId
+          || raw.operationId !== request.operationId || raw.requestDigest !== settlementDigest(account.accountId, request))
+          throw serviceError("service-authorisation-failed", 403);
+        if (sameKeys(raw.result, ["status", "head"]) && raw.result.status === "committed") {
+          const accepted = validateStarlingHead(raw.result.head, "service-state-invalid");
+          if (!accepted || accepted.revision !== request.expectedHead.revision + 1 ||
+              accepted.sealRef !== request.candidateSealStorageRef)
+            throw serviceError("service-state-invalid", 500);
+          outcome = {status: "committed", head: accepted};
+        } else if (sameKeys(raw.result, ["status", "reason"]) && raw.result.status === "conflict"
+          && ["head-conflict", "head-revision-exhausted", "candidate-object-missing"].includes(raw.result.reason)) {
+          // Do not expose conflicting Head or other owners' data.
+          outcome = {status: "conflict"};
+        } else throw serviceError("service-state-invalid", 500);
+      }
+      requireWorkingEditionScope(pocket, ["receipt"], true);
+      if (Date.parse(session.expiresAt) <= clockMilliseconds())
+        throw serviceError("service-session-expired", 401, {clearSession: true});
+      return frozen({status: 200, body: {apiVersion: 1, ok: true, operationId: request.operationId,
+        syncedPocketId: request.syncedPocketId, changeDigest: request.changeDigest, ...outcome}, session: null});
+    }));
   }
 
   async function objectHeadCall(method, args) {
@@ -2205,8 +2371,8 @@ function createServiceCore(input) {
   async function putOpaqueObject(value) {
     const { context, body } = invocation(value);
     const request = validateObjectHeadRequest(body, ["apiVersion", "operationId", "syncedPocketId", "storageRef", "record"]);
-    await authoriseObjectHead(context, request.syncedPocketId);
-    const result = await objectHeadCall("putObject", [request.syncedPocketId, request.storageRef, request.record]);
+    const result = await scopedObjectHead(context, request.syncedPocketId, ["commit"],
+      () => objectHeadCall("putObject", [request.syncedPocketId, request.storageRef, request.record]));
     return frozen({ status: 200, body: { apiVersion: 1, ok: true, operationId: request.operationId,
       syncedPocketId: request.syncedPocketId, storageRef: request.storageRef, created: result.created === true }, session: null });
   }
@@ -2214,8 +2380,8 @@ function createServiceCore(input) {
   async function getOpaqueObject(value) {
     const { context, body } = invocation(value);
     const request = validateObjectHeadRequest(body, ["apiVersion", "operationId", "syncedPocketId", "storageRef"]);
-    await authoriseObjectHead(context, request.syncedPocketId);
-    const record = await objectHeadCall("getObject", [request.syncedPocketId, request.storageRef]);
+    const record = await scopedObjectHead(context, request.syncedPocketId, ["view"],
+      () => objectHeadCall("getObject", [request.syncedPocketId, request.storageRef]));
     return frozen({ status: 200, body: { apiVersion: 1, ok: true, operationId: request.operationId,
       syncedPocketId: request.syncedPocketId, storageRef: request.storageRef, present: record !== null, record }, session: null });
   }
@@ -2223,8 +2389,8 @@ function createServiceCore(input) {
   async function objectPresence(value) {
     const { context, body } = invocation(value);
     const request = validateObjectHeadRequest(body, ["apiVersion", "operationId", "syncedPocketId", "storageRefs"]);
-    await authoriseObjectHead(context, request.syncedPocketId);
-    const rows = await objectHeadCall("presence", [request.syncedPocketId, request.storageRefs]);
+    const rows = await scopedObjectHead(context, request.syncedPocketId, ["view"],
+      () => objectHeadCall("presence", [request.syncedPocketId, request.storageRefs]));
     return frozen({ status: 200, body: { apiVersion: 1, ok: true, operationId: request.operationId,
       syncedPocketId: request.syncedPocketId, rows }, session: null });
   }
@@ -2232,7 +2398,7 @@ function createServiceCore(input) {
   async function initialiseShadowHead(value) {
     const { context, body } = invocation(value);
     const request = validateObjectHeadRequest(body, ["apiVersion", "operationId", "syncedPocketId"]);
-    const account = await authoriseObjectHead(context, request.syncedPocketId);
+    const account = await authoriseObjectHead(context, request.syncedPocketId, ["commit"]);
     return withPocketAuthorityLock(request.syncedPocketId, async () => {
       const authority = await transact("readonly", (transaction) =>
         readPersistenceAuthorityRecord(transaction, account, request.syncedPocketId));
@@ -2247,23 +2413,42 @@ function createServiceCore(input) {
 
   async function readShadowHead(value) {
     const { context, body } = invocation(value);
+    if (body?.workingEdition === "receipt") return readWorkingEditionReceipt(context, body);
+    if (body?.workingEdition === "mode") {
+      const request = validateObjectHeadRequest(body, ["apiVersion", "operationId", "syncedPocketId", "workingEdition"]);
+      return transact("readonly", async transaction => {
+        const {account} = await authoriseSession(transaction, context.sessionId, clockMilliseconds());
+        const pocket = await requireOwnedPocket(transaction, account, request.syncedPocketId);
+        return frozen({status: 200, body: {apiVersion: 1, ok: true, operationId: request.operationId,
+          syncedPocketId: request.syncedPocketId, restricted: !!pocket.workingEdition}, session: null});
+      });
+    }
     const request = validateObjectHeadRequest(body, ["apiVersion", "operationId", "syncedPocketId"]);
-    await authoriseObjectHead(context, request.syncedPocketId);
-    const head = await objectHeadCall("readHead", [request.syncedPocketId]);
+    const head = await scopedObjectHead(context, request.syncedPocketId, ["view"],
+      () => objectHeadCall("readHead", [request.syncedPocketId]));
     return frozen({ status: 200, body: { apiVersion: 1, ok: true, operationId: request.operationId, syncedPocketId: request.syncedPocketId, head }, session: null });
   }
 
   async function compareAndSetShadowHead(value) {
     const { context, body } = invocation(value);
+    if (body?.workingEdition === "settle") return settleWorkingEdition(context, body);
     const legacyFields = ["apiVersion", "operationId", "syncedPocketId", "expectedHead", "candidateSealStorageRef"];
     const authoritativeFields = [...legacyFields, "expectedAuthorityRevision"];
     const authoritative = isObject(body) && Object.prototype.hasOwnProperty.call(body, "expectedAuthorityRevision");
     const request = validateObjectHeadRequest(body, authoritative ? authoritativeFields : legacyFields);
     if (authoritative) positiveInteger(request.expectedAuthorityRevision);
-    const account = await authoriseObjectHead(context, request.syncedPocketId);
+    const account = await authoriseObjectHead(context, request.syncedPocketId, ["commit"]);
     return withPocketAuthorityLock(request.syncedPocketId, async () => {
-      const authority = await transact("readonly", (transaction) =>
-        readPersistenceAuthorityRecord(transaction, account, request.syncedPocketId));
+      const {authority, restricted} = await transact("readonly", async transaction => {
+        const pocket = await requireOwnedPocket(transaction, account, request.syncedPocketId, ["commit"]);
+        return {authority: await readPersistenceAuthorityRecord(transaction, account, request.syncedPocketId),
+          restricted: !!pocket.workingEdition};
+      });
+      // Only the initial empty encrypted root may use the old bootstrap CAS.
+      // No legacy authoring of a restricted accepted Head.
+      if (restricted && (authority.currentMode !== "whole-record" || authoritative
+          || request.expectedHead?.revision !== 0 || request.expectedHead?.sealRef !== null))
+        throw serviceError("service-authorisation-failed", 403);
       if (authority.currentMode === "whole-record") {
         if (!persistenceAuthorityIsSteady(authority)) {
           throw serviceError("service-persistence-authority-transition-active", 409);
@@ -2833,6 +3018,9 @@ function createServiceCore(input) {
           credentialIds: [credential.credentialId],
           syncedPocketId: null,
           createdAt,
+          ...(we01Policy && accountIntent === "create-new-account"
+            && Date.parse(we01Policy.expiresAt) > commitAt
+            ? {workingEditionPolicyId:we01Policy.policyId} : {}),
         });
         await insertRecord(
           transaction,
@@ -3137,6 +3325,7 @@ function createServiceCore(input) {
       if (pocket === null || pocket.accountId !== account.accountId) {
         throw serviceError("service-state-invalid", 500);
       }
+      requireWorkingEditionScope(pocket, ["view"]);
       return frozen({
         status: 200,
         body: {
@@ -3162,6 +3351,7 @@ function createServiceCore(input) {
     return transact("readonly", async (transaction) => {
       const { account, session } = await authoriseSession(transaction, context.sessionId, at);
       const ready = account.syncedPocketId !== null;
+      if (ready) await requireOwnedPocket(transaction, account, account.syncedPocketId);
       return frozen({ status: 200, body: {
         apiVersion: 1, ok: true, operationId: request.operationId,
         status: ready ? "ready" : "not-configured",
@@ -3196,6 +3386,7 @@ function createServiceCore(input) {
       if (pocket === null || pocket.accountId !== account.accountId) {
         throw serviceError("service-record-not-found", 404);
       }
+      requireWorkingEditionScope(pocket, ["view"]);
       if (pocket.revision !== request.revision) {
         throw serviceError("service-record-not-found", 404);
       }
@@ -3270,6 +3461,17 @@ function createServiceCore(input) {
           throw serviceError("service-state-invalid", 500);
         }
       }
+      if (pocket) {
+        const grant = requireWorkingEditionScope(pocket, ["commit", "receipt"]);
+        if (grant && (account.workingEditionPolicyId !== grant.policyId
+          || request.workingEditionSource !== "new-empty-ownerless"
+          || request.operationId !== grant.initialOperationId))
+          throw serviceError("service-authorisation-failed",403);
+      }
+      if (we01Policy && !pocket && (account.workingEditionPolicyId !== we01Policy.policyId
+          || request.workingEditionSource !== "new-empty-ownerless"
+          || request.expectedRevision !== 0 || Date.parse(we01Policy.expiresAt) <= clockMilliseconds()))
+        throw serviceError("service-authorisation-failed", 403);
       const authority = account.syncedPocketId === null
         ? null
         : await readPersistenceAuthorityRecord(transaction, account, request.syncedPocketId);
@@ -3290,6 +3492,9 @@ function createServiceCore(input) {
         }
         return storedOperationResult(existingOperation, request.attemptKind);
       }
+      if (pocket?.workingEdition) throw serviceError("service-authorisation-failed", 403);
+      if (we01Policy && Date.parse(we01Policy.expiresAt) <= clockMilliseconds())
+        throw serviceError("service-authorisation-failed",403);
       if (pocket !== null) {
         if (!persistenceAuthorityIsSteady(authority)) {
           throw serviceError("service-persistence-authority-transition-active", 409);
@@ -3320,6 +3525,10 @@ function createServiceCore(input) {
           encryptedRecordSize,
           encryptedRecord: request.encryptedRecord,
           createdAt: pocket ? pocket.createdAt : timestamp(at),
+          ...(we01Policy && !pocket ? {workingEdition: {
+            schema: WE01_POLICY_SCHEMA, policyId: we01Policy.policyId, initialOperationId: request.operationId,
+            expiresAt: we01Policy.expiresAt, stage: "setup", rights: {view: true, commit: true, receipt: true}
+          }} : {}),
         });
         if (pocket) {
           await replaceRecord(
@@ -3434,7 +3643,7 @@ function createServiceCore(input) {
     const at = clockMilliseconds();
     return transactAuthorityMutation(request.syncedPocketId, async (transaction) => {
       const { account } = await authoriseSession(transaction, context.sessionId, at);
-      await requireOwnedPocket(transaction, account, request.syncedPocketId);
+      await requireOwnedPocket(transaction, account, request.syncedPocketId, ["view", "commit"]);
       const authority = await readPersistenceAuthorityRecord(transaction, account, request.syncedPocketId);
       if (authority.transition !== null
           && authority.transition.transitionId === request.transitionId
@@ -3467,7 +3676,7 @@ function createServiceCore(input) {
     const at = clockMilliseconds();
     return transactAuthorityMutation(request.syncedPocketId, async (transaction) => {
       const { account } = await authoriseSession(transaction, context.sessionId, at);
-      await requireOwnedPocket(transaction, account, request.syncedPocketId);
+      await requireOwnedPocket(transaction, account, request.syncedPocketId, ["view", "commit"]);
       const authority = await readPersistenceAuthorityRecord(transaction, account, request.syncedPocketId);
       if (authority.authorityRevision !== request.expectedAuthorityRevision
           || authority.currentMode !== "whole-record"
@@ -3481,6 +3690,21 @@ function createServiceCore(input) {
       if (!pocket || pocket.accountId !== account.accountId
           || pocket.revision !== request.rollbackRevision) {
         return authorityConflictWrapper(request, authority);
+      }
+      if (pocket.workingEdition) {
+        const g = requireWorkingEditionScope(pocket, ["view", "commit"]);
+        const creation = await readRecord(transaction, COLLECTIONS.operations,
+          operationKey(account.accountId, request.syncedPocketId, g.initialOperationId));
+        const keyState = await loadKeySetState(transaction, account, request.syncedPocketId);
+        if (g.stage !== "setup" || pocket.revision !== 1 || request.rollbackRevision !== 1
+          || request.adoptionHead.revision !== 1 || creation?.result?.status !== "committed"
+          || creation.result.revision !== 1 || !keyState.keySet
+          || !["device", "passkey-prf", "recovery"].every(kind => keyState.envelopes.some(e => e.envelopeKind === kind && e.status === "active")))
+          throw serviceError("service-authorisation-failed", 403);
+        // The initial encrypted setup record and its original receipt were
+        // already bound on first creation; activate only together with the
+        // accepted Starling authority and independently existing envelopes.
+        // Activate only after all final Head and authority checks below.
       }
       const actualHead = await objectHeadCall("readHead", [request.syncedPocketId]);
       if (!sameStarlingHead(actualHead, request.adoptionHead)) {
@@ -3498,6 +3722,11 @@ function createServiceCore(input) {
         rollbackRevision: request.rollbackRevision,
         adoptionHead: request.adoptionHead,
       });
+      if (pocket.workingEdition) {
+        const g = requireWorkingEditionScope(pocket, ["view", "commit"]);
+        await replaceRecord(transaction, COLLECTIONS.pockets, request.syncedPocketId, pocket,
+          frozen({...pocket, storeVersion: pocket.storeVersion + 1, workingEdition: {...g, stage: "active"}}));
+      }
       await replaceRecord(transaction, COLLECTIONS.persistenceAuthorities,
         request.syncedPocketId, authority, next);
       return frozen({ status: 200, body: { apiVersion: 1, ok: true,
@@ -3512,7 +3741,7 @@ function createServiceCore(input) {
     const at = clockMilliseconds();
     return transactAuthorityMutation(request.syncedPocketId, async (transaction) => {
       const { account } = await authoriseSession(transaction, context.sessionId, at);
-      await requireOwnedPocket(transaction, account, request.syncedPocketId);
+      await requireOwnedPocket(transaction, account, request.syncedPocketId, ["view", "commit"]);
       const authority = await readPersistenceAuthorityRecord(transaction, account, request.syncedPocketId);
       if (authority.authorityRevision !== request.expectedAuthorityRevision
           || authority.transition === null
@@ -3582,7 +3811,7 @@ function createServiceCore(input) {
     const at = clockMilliseconds();
     return transact("readwrite", async (transaction) => {
       const { account } = await authoriseSession(transaction, context.sessionId, at);
-      await requireOwnedPocket(transaction, account, request.syncedPocketId);
+      await requireOwnedPocket(transaction, account, request.syncedPocketId, ["view", "commit"]);
       const digest = keyMutationDigest(account.accountId, "add-envelope", request);
       const replay = await existingKeyOperation(transaction, account, request, "add-envelope", digest);
       if (replay) return replay;
@@ -3654,7 +3883,7 @@ function createServiceCore(input) {
     const at = clockMilliseconds();
     return transact("readwrite", async (transaction) => {
       const { account } = await authoriseSession(transaction, context.sessionId, at);
-      await requireOwnedPocket(transaction, account, request.syncedPocketId);
+      await requireOwnedPocket(transaction, account, request.syncedPocketId, ["view", "commit"]);
       const digest = keyMutationDigest(account.accountId, "revoke-envelope", request);
       const replay = await existingKeyOperation(transaction, account, request, "revoke-envelope", digest);
       if (replay) return replay;
@@ -3700,7 +3929,7 @@ function createServiceCore(input) {
     const at = clockMilliseconds();
     return transact("readwrite", async (transaction) => {
       const { account } = await authoriseSession(transaction, context.sessionId, at);
-      await requireOwnedPocket(transaction, account, request.syncedPocketId);
+      await requireOwnedPocket(transaction, account, request.syncedPocketId, ["view", "commit"]);
       const digest = keyMutationDigest(account.accountId, "initialise-recovery", request);
       const replay = await existingKeyOperation(transaction, account, request,
         "initialise-recovery", digest);
@@ -3781,6 +4010,7 @@ function createServiceCore(input) {
         if (Date.parse(existing.expiresAt) <= at) throw serviceError("service-ceremony-expired", 410);
         const account = await readRecord(transaction, COLLECTIONS.accounts, existing.accountId);
         if (!account) throw serviceError("service-state-invalid", 500);
+        await denyRestrictedRecovery(transaction, account);
         const state = await loadKeySetState(transaction, account, existing.syncedPocketId);
         if (!state.keySet || state.keySet.recoveryStatus !== "ready"
             || state.keySet.recoveryVersion !== existing.recoveryVersion
@@ -3801,6 +4031,7 @@ function createServiceCore(input) {
       }
       await requireOwnedPocket(transaction, account, locator.syncedPocketId);
       const credentials = await loadAccountCredentials(transaction, account);
+      await denyRestrictedRecovery(transaction, account);
       const state = await loadKeySetState(transaction, account, locator.syncedPocketId);
       if (!state.keySet || state.keySet.recoveryStatus !== "ready"
           || state.keySet.accountLocator !== request.accountLocator
@@ -3848,6 +4079,7 @@ function createServiceCore(input) {
     if (ceremony.finishDigest !== digest) throw serviceError("service-operation-reuse", 409);
     const account = await readRecord(transaction, COLLECTIONS.accounts, ceremony.accountId);
     if (!account) throw serviceError("service-state-invalid", 500);
+    await denyRestrictedRecovery(transaction, account);
     const state = await loadKeySetState(transaction, account, ceremony.syncedPocketId);
     if (!state.keySet || state.keySet.recoveryStatus !== "rotation-required"
         || state.keySet.recoveryOperationId !== ceremony.operationId
@@ -3884,6 +4116,7 @@ function createServiceCore(input) {
       if (Date.parse(ceremony.expiresAt) <= at) throw serviceError("service-ceremony-expired", 410);
       const account = await readRecord(transaction, COLLECTIONS.accounts, ceremony.accountId);
       if (!account) throw serviceError("service-state-invalid", 500);
+      await denyRestrictedRecovery(transaction, account);
       const state = await loadKeySetState(transaction, account, ceremony.syncedPocketId);
       if (!state.keySet || state.keySet.recoveryStatus !== "ready"
           || state.keySet.recoveryVersion !== ceremony.recoveryVersion
@@ -3926,6 +4159,7 @@ function createServiceCore(input) {
       if (!account || account.storeVersion !== prepared.account.storeVersion) {
         throw serviceError("service-transaction-conflict", 409, { retryable: true });
       }
+      await denyRestrictedRecovery(transaction, account);
       const state = await loadKeySetState(transaction, account, ceremony.syncedPocketId);
       if (!state.keySet || state.keySet.storeVersion !== prepared.keySet.storeVersion
           || state.keySet.recoveryStatus !== "ready") {
@@ -3979,7 +4213,7 @@ function createServiceCore(input) {
     return transact("readwrite", async (transaction) => {
       const authorised = await authoriseSession(transaction, context.sessionId, at);
       const { account, credential } = authorised;
-      await requireOwnedPocket(transaction, account, request.syncedPocketId);
+      await requireOwnedPocket(transaction, account, request.syncedPocketId, ["view", "commit"]);
       await requireRecoveryRotationCredential(transaction, account, credential, request);
       const digest = keyMutationDigest(account.accountId, "rotate-recovery", request);
       const replay = await existingKeyOperation(transaction, account, request,
@@ -4049,7 +4283,23 @@ function createServiceCore(input) {
     });
   }
 
-  return Object.freeze({
+  // Trusted in-process operator control only; never registered as an HTTP
+  // route. Withdrawal is monotonic and ordered by the same Pocket lock.
+  async function withdrawWorkingEdition({accountId, syncedPocketId, right} = {}) {
+    if (!we01Policy || !WE01_RIGHTS.includes(right)) throw serviceError("service-authorisation-failed", 403);
+    identifier(accountId); identifier(syncedPocketId);
+    return withPocketAuthorityLock(syncedPocketId, () => transact("readwrite", async transaction => {
+      const pocket = await readRecord(transaction, COLLECTIONS.pockets, syncedPocketId, true);
+      if (!pocket || pocket.accountId !== accountId || pocket.workingEdition?.policyId !== we01Policy.policyId)
+        throw serviceError("service-authorisation-failed", 403);
+      const g = pocket.workingEdition;
+      if (g.rights[right] !== false) await replaceRecord(transaction, COLLECTIONS.pockets, syncedPocketId, pocket,
+        frozen({...pocket, storeVersion: pocket.storeVersion + 1, workingEdition: {...g, rights: {...g.rights, [right]: false}}}));
+      return true;
+    }));
+  }
+
+  const core = {
     beginRegistration,
     finishRegistration,
     beginAuthentication,
@@ -4076,7 +4326,9 @@ function createServiceCore(input) {
     initialiseShadowHead,
     readShadowHead,
     compareAndSetShadowHead,
-  });
+  };
+  Object.defineProperty(core, "withdrawWorkingEdition", {value: withdrawWorkingEdition});
+  return Object.freeze(core);
 }
 
 const serviceExports = { POLICY, COLLECTIONS, createServiceCore };

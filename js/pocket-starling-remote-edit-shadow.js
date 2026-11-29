@@ -176,14 +176,20 @@
       return prepareCandidate(inserted.candidate);
     }
 
-    async function prepareWorkingSet(operations, preservationProjection) {
-      const composed = await logical.compose(base, operations, preservationProjection);
+    async function prepareWorkingSet(operations, preservationProjection, workingEdition = null) {
+      const composed = await logical.compose(base, operations, preservationProjection,
+        workingEdition === null ? null : {changeId:workingEdition.changeId,expectedHead});
       if (!composed || composed.ok !== true) return composed;
       if (composed.changed === false && composed.reason === "no-change")
         return Object.freeze({ outcome: "unchanged" });
       if (composed.changed !== true || !composed.candidate)
         throw fail("remote-edit-input-invalid");
-      return prepareCandidate(composed.candidate);
+      const prepared = await prepareCandidate(composed.candidate);
+      if (workingEdition === null) return prepared;
+      if (!composed.workingEdition) throw fail("remote-edit-authority-mismatch");
+      const result = Object.defineProperties({}, Object.getOwnPropertyDescriptors(prepared));
+      Object.defineProperty(result,"workingEdition",{value:composed.workingEdition});
+      return Object.freeze(result);
     }
 
     return Object.freeze({

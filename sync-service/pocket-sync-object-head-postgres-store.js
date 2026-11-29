@@ -222,7 +222,9 @@ function sameHead(left, right) {
 // Internal storage primitive. query belongs to the caller's existing read-write
 // PostgreSQL transaction. Never expose the result as a receipt or VIEW without
 // independently established current authority, including at actual admission.
-async function settleHeadOperationInTransaction(query, input) {
+async function settleHeadOperationInTransaction(query, input, beforeAdmission = null) {
+  if (beforeAdmission !== null && typeof beforeAdmission !== "function")
+    throw storeError("object-head-store-operation-invalid");
   const fields = ["accountId", "syncedPocketId", "operationId", "expectedHead",
     "candidateSealStorageRef", "expectedAuthorityRevision", "changeDigest"];
   if (!exact(input, fields)) throw storeError("object-head-store-operation-invalid");
@@ -263,6 +265,7 @@ async function settleHeadOperationInTransaction(query, input) {
   if (locked.rowCount !== 1 || locked.rows.length !== 1)
     throw storeError("object-head-store-state-invalid");
   const current = storedHead(locked.rows[0]);
+  if (beforeAdmission) beforeAdmission();
   const prior = await query(
     "SELECT store_version, record FROM public.pocket_sync_records WHERE collection = 'operations' AND record_key = $1",
     [key]);
@@ -306,6 +309,7 @@ async function settleHeadOperationInTransaction(query, input) {
       if (candidate.rowCount !== 1 || candidate.rows.length !== 1)
         throw storeError("object-head-store-state-invalid");
       storedObject(candidate.rows[0], candidateRef);
+      if (beforeAdmission) beforeAdmission();
       const updated = await query(SQL.headCompareAndSet, [
         pocket, expected.revision, expected.sealRef, candidateRef, MAX_SAFE_REVISION
       ]);
@@ -319,6 +323,7 @@ async function settleHeadOperationInTransaction(query, input) {
       result = { status: "committed", head: accepted };
     }
   }
+  if (beforeAdmission) beforeAdmission();
   const record = { kind, schemaVersion: 1, storeVersion: 1, accountId: account,
     syncedPocketId: pocket, operationId: operation, requestDigest: digest, result };
   const inserted = await query(

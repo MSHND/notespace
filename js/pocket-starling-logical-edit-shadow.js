@@ -1738,16 +1738,139 @@
     };
   }
 
-  async function compose(base, operations, preservationProjection) {
+  // Restricted fictional-owner Canon provenance. Encrypted preservation
+  // data is covered by the existing authenticated logical root.
+  const WE01_CANON_KEY = "pocket.workingEdition.canon.v1";
+  const WE01_CANON_LIMIT = 512;
+  const validChangeId = value => typeof value === "string" &&
+    /^c-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
+  function reserveWorkingEditionChange() {
+    try { return "c-" + global.crypto.randomUUID(); } catch (_error) { return null; }
+  }
+  function validEditionHead(head) {
+    return exact(head, ["schema","revision","sealRef"]) && head.schema === "pocket.starling.head.v1"
+      && Number.isSafeInteger(head.revision) && head.revision >= 1 && typeof head.sealRef === "string" && !!head.sealRef;
+  }
+  function validEditionMetadata(value, pocketId) {
+    if (!exact(value, ["schema","syncedPocketId","units","lastChange","acceptedChanges"]) || value.schema !== WE01_CANON_KEY
+        || value.syncedPocketId !== pocketId || !Array.isArray(value.units) || value.units.length > WE01_CANON_LIMIT
+        || !Array.isArray(value.acceptedChanges) || value.acceptedChanges.length < 1
+        || value.acceptedChanges.length > WE01_CANON_LIMIT || !value.acceptedChanges.every(validChangeId)
+        || new Set(value.acceptedChanges).size !== value.acceptedChanges.length
+        || !exact(value.lastChange, ["changeId","originalHead","originalLogicalSealRef","operationDigest","effects"])
+        || !validChangeId(value.lastChange.changeId) || !validEditionHead(value.lastChange.originalHead)
+        || value.acceptedChanges[value.acceptedChanges.length - 1] !== value.lastChange.changeId
+        || value.acceptedChanges.length !== value.lastChange.originalHead.revision
+        || typeof value.lastChange.originalLogicalSealRef !== "string"
+        || !/^[a-f0-9]{64}$/.test(value.lastChange.operationDigest || "")
+        || !Array.isArray(value.lastChange.effects) || value.lastChange.effects.length < 1
+        || value.lastChange.effects.length > WE01_CANON_LIMIT) return false;
+    const ids = new Set(), units = new Set(), versions = new Set(), byNode = new Map();
+    for (const row of value.units) {
+      if (!exact(row, ["nodeId","unitId","versionId"]) || typeof row.nodeId !== "string" || !row.nodeId || row.nodeId === "root"
+          || typeof row.unitId !== "string" || !row.unitId.startsWith("u:" + pocketId + ":")
+          || typeof row.versionId !== "string" || !row.versionId.startsWith("v:" + pocketId + ":")
+          || ids.has(row.nodeId) || units.has(row.unitId) || versions.has(row.versionId)) return false;
+      ids.add(row.nodeId); units.add(row.unitId); versions.add(row.versionId); byNode.set(row.nodeId,row);
+    }
+    const seen = new Set();
+    for (const effect of value.lastChange.effects) {
+      if (!exact(effect, ["nodeId","unitId","originalVersionId","acceptedVersionId"]) || seen.has(effect.nodeId))
+        return false;
+      const row = byNode.get(effect.nodeId);
+      if (!row || row.unitId !== effect.unitId || row.versionId !== effect.acceptedVersionId
+          || effect.originalVersionId === effect.acceptedVersionId
+          || (effect.originalVersionId !== null && (typeof effect.originalVersionId !== "string"
+            || !effect.originalVersionId.startsWith("v:" + pocketId + ":")))) return false;
+      seen.add(effect.nodeId);
+    }
+    return true;
+  }
+  async function editionPrior(state, input, projection) {
+    if (!exact(input, ["changeId","expectedHead"]) || !validChangeId(input.changeId) || !validEditionHead(input.expectedHead)
+        || !projection.supplied || Object.hasOwn(projection.value.dataExtras, WE01_CANON_KEY)) return null;
+    const prior = await load(state, state.root.preservationRef, "preservation");
+    if (!prior.ok || !validPreservation(state.logical,prior.object)) return null;
+    const metadata = prior.object.value.dataExtras[WE01_CANON_KEY];
+    const pocket = state.semanticBinding.syncedPocketId;
+    if (metadata === undefined) {
+      const content = await load(state,state.root.contentRef,"content-trie");
+      if (!content.ok || !validContentTrie(state.logical,content.object) || content.object.hasValue
+          || content.object.children.length || prior.object.value.tombstones.length || input.expectedHead.revision !== 1)
+        return null;
+      return {pocket, byNode:new Map(), touched:new Set(), input, acceptedChanges:[]};
+    }
+    if (!validEditionMetadata(metadata,pocket) || metadata.acceptedChanges.includes(input.changeId)
+        || metadata.acceptedChanges.length >= WE01_CANON_LIMIT
+        || metadata.lastChange.originalHead.revision + 1 !== input.expectedHead.revision) return null;
+    return {pocket, byNode:new Map(metadata.units.map(row => [row.nodeId,row])), touched:new Set(), input,
+      acceptedChanges:metadata.acceptedChanges.slice()};
+  }
+  async function editionOperationAllowed(state, operation, edition) {
+    const {type,input} = operation;
+    if (type === "payload") return edition.byNode.has(input.nodeId) || edition.touched.has(input.nodeId);
+    if (type !== "insert" || edition.byNode.has(input.nodeId) || edition.touched.has(input.nodeId)) return false;
+    if (input.parentId !== "root" && !edition.byNode.has(input.parentId) && !edition.touched.has(input.parentId)) return false;
+    const children = await readChildrenRef(state,input.parentId);
+    if (!children.ok) return false;
+    if (!children.found) return input.toIndex === 0;
+    const sequence = await sequenceRoot(state,children.valueRef);
+    return sequence.ok && input.toIndex === sequence.page.count;
+  }
+  async function editionNodeRefs(state,nodeId) {
+    const content = await readTrieValue(state,state.root.contentRef,"content-trie",nodeId);
+    const children = await readChildrenRef(state,nodeId);
+    return content.ok && children.ok ? [content.found ? content.valueRef : null, children.found ? children.valueRef : null] : null;
+  }
+  async function editionProjection(original, state, edition, operations, projection) {
+    const units = new Map(edition.byNode), effects = [];
+    let ordinal = 0;
+    for (const nodeId of [...edition.touched].sort()) {
+      const prior = edition.byNode.get(nodeId) || null;
+      const before = await editionNodeRefs(original,nodeId), after = await editionNodeRefs(state,nodeId);
+      if (!before || !after || !after[0] || (!!before[0] !== !!prior)) return null;
+      if (prior && before[0] === after[0] && before[1] === after[1]) continue;
+      const unique = edition.pocket + ":" + edition.input.changeId + ":" + (++ordinal);
+      const row = {nodeId, unitId:prior ? prior.unitId : "u:" + unique, versionId:"v:" + unique};
+      if ([...units.values()].some(item => item.nodeId !== nodeId &&
+        (item.unitId === row.unitId || item.versionId === row.versionId))) return null;
+      if (prior?.versionId === row.versionId) return null;
+      units.set(nodeId,row);
+      effects.push({nodeId,unitId:row.unitId,originalVersionId:prior ? prior.versionId : null,acceptedVersionId:row.versionId});
+    }
+    if (!effects.length || units.size > WE01_CANON_LIMIT) return null;
+    const frozenChange = original.logical.canonical({operations,projection:projection.value,
+      originalHead:edition.input.expectedHead,originalLogicalSealRef:original.acceptedSealRef,changeId:edition.input.changeId});
+    if (!frozenChange.ok) return null;
+    let operationDigest;
+    try {
+      const digest = await global.crypto.subtle.digest("SHA-256",new TextEncoder().encode(frozenChange.bytes));
+      operationDigest = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2,"0")).join("");
+    } catch (_error) { return null; }
+    const metadata = {schema:WE01_CANON_KEY,syncedPocketId:edition.pocket,
+      acceptedChanges:[...edition.acceptedChanges,edition.input.changeId],
+      units:[...units.values()].sort((a,b)=>a.nodeId.localeCompare(b.nodeId)),lastChange:{
+        changeId:edition.input.changeId,originalHead:edition.input.expectedHead,
+        originalLogicalSealRef:original.acceptedSealRef,operationDigest,effects}};
+    if (!validEditionMetadata(metadata,edition.pocket)) return null;
+    return {metadata, value:{...projection.value,dataExtras:{...projection.value.dataExtras,[WE01_CANON_KEY]:metadata}}};
+  }
+
+  async function compose(base, operations, preservationProjection, workingEdition = null) {
     const original = baseStates.get(base);
     if (!original) return composeFailure("invalid-base-token");
     const captured = snapshotComposeOperations(operations);
     if (!captured.ok) return composeFailure("invalid-compose-input");
-    const projection = snapshotOwnerProjection(
+    let projection = snapshotOwnerProjection(
       original.logical,
       preservationProjection,
     );
     if (!projection.ok) return composeFailure("invalid-owner-projection");
+    let edition = null, editionMetadata = null;
+    if (workingEdition !== null) {
+      edition = await editionPrior(original,workingEdition,projection);
+      if (!edition) return composeFailure("working-edition-base-unproved");
+    }
     if (captured.operations.length === 0 && !projection.supplied)
       return Object.freeze({ ok: true, changed: false, reason: "no-change" });
 
@@ -1768,6 +1891,8 @@
     const deleteRetentions = [];
     for (let operationIndex = 0; operationIndex < captured.operations.length; operationIndex += 1) {
       const operation = captured.operations[operationIndex];
+      if (edition && !await editionOperationAllowed(workingState,operation,edition))
+        return composeFailure("working-edition-operation-not-admitted",operationIndex);
       const workingBase = Object.freeze({});
       baseStates.set(workingBase, workingState);
       let result;
@@ -1789,6 +1914,11 @@
         return composeFailure(result && typeof result.reason === "string" ? result.reason : "invalid-compose-input", operationIndex);
       }
       if (result.changed === false) continue;
+      if (edition) {
+        edition.touched.add(operation.input.nodeId);
+        if (operation.type === "insert" && operation.input.parentId !== "root")
+          edition.touched.add(operation.input.parentId);
+      }
       if (!result.candidate) {
         if (finalCandidate) semanticTransitions.delete(finalCandidate);
         return composeFailure("invalid-compose-input", operationIndex);
@@ -1819,6 +1949,12 @@
         cache,
         stats,
       );
+    }
+    if (edition) {
+      const proposed = await editionProjection(original,workingState,edition,captured.operations,projection);
+      if (!proposed) return composeFailure("working-edition-change-unproved");
+      editionMetadata = proposed.metadata;
+      projection = {ok:true,supplied:true,value:proposed.value};
     }
     if (projection.supplied) {
       const projected = await projectOwnerPreservation(
@@ -1852,7 +1988,8 @@
     semanticTransitions.delete(finalCandidate);
     registerSemanticTransition(workingState, candidate);
     if (deleteRetentions.length > 0) deleteRetentionWitnesses.set(candidate, Object.freeze(deleteRetentions));
-    return Object.freeze({ ok: true, changed: true, candidate });
+    return Object.freeze({ ok: true, changed: true, candidate,
+      ...(editionMetadata ? {workingEdition:editionMetadata} : {}) });
   }
 
   function deleteRetentionWitness(candidate) {
@@ -1872,5 +2009,8 @@
     deleteRetentionWitness,
     diagnostics,
     semanticTransitionBinding,
+    reserveWorkingEditionChange,
+    validEditionMetadata,
+    WE01_CANON_KEY,
   });
 })(typeof window !== "undefined" ? window : globalThis);
