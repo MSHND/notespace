@@ -87,10 +87,9 @@
       && typeof integration.continueOwnerlessFirstCreate === "function";
     if (!global.document || global.PocketSyncUiInstalled) return false;
     const document = global.document;
-    // Preview only: the existing server policy independently admits creation.
-    const fictionalPreview = global.location?.protocol === "https:"
-      && global.location.hostname === "localhost"
-      && new URLSearchParams(global.location.search).get("we01-fictional") === "1";
+    // Same page-lifetime presentation decision as Main; this is not a grant.
+    // The existing server policy independently admits creation.
+    const fictionalPreview = global.workingEditionPaperPreview?.() === true;
     const button = document.getElementById("cmdSync");
     const topbarButton = document.getElementById("btnOpenSynced");
     if (!(button instanceof global.HTMLButtonElement) || !(topbarButton instanceof global.HTMLButtonElement)) return false;

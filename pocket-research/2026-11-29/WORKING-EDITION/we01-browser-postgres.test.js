@@ -68,7 +68,22 @@ async function openBrowser(browser, origin, nativeAckFault = false, paperPreview
       responses.push({ route: url.pathname.slice(SERVICE_ROOT.length), response });
     }
   });
-  assert.equal((await page.goto(paperPreview ? origin + "/?we01-fictional=1" : origin)).status(), 200);
+  if (paperPreview) {
+    // Preserve the reviewed static boundary: the former query entry must
+    // remain denied. No weakening of the server or its approved asset paths.
+    const denied = await context.request.get(origin + "/?we01-fictional=1");
+    try { assert.equal(denied.status(), 404); } finally { await denied.dispose(); }
+    console.log("WE01_WRITING_ENTRY query-denied");
+  }
+  const response = await page.goto(paperPreview ? origin + "/#we01-fictional" : origin);
+  if (paperPreview) console.log("WE01_WRITING_ENTRY status=" + (response?.status() ?? "none"));
+  assert.equal(response?.status(), 200);
+  if (paperPreview) {
+    assert.equal(new URL(page.url()).hash, "#we01-fictional");
+    assert.equal(await page.evaluate(() => location.search === "" && workingEditionPaperPreview() === true), true);
+    assert.equal(await page.evaluate(() => canShowPocketTree()), false);
+    console.log("WE01_WRITING_ENTRY closed-preview-ready");
+  }
   assert.equal(await page.evaluate(() => Boolean(window.isSecureContext
     && window.PocketSyncActiveIntegration
     && window.PocketStarlingRealTruthAdmission)), true);
@@ -756,10 +771,12 @@ test("WE01 restricted new owner: permanent identity, atomic receipt, independent
 
 // New real-controls witness; prior native, legacy and restricted witnesses remain intact.
 async function we01Door(page, action, selector, nextSelector) {
-  await page.getByRole("button",{name:action,exact:true}).click();
-  await page.locator(selector+":visible, "+nextSelector+":visible").first().waitFor({state:"visible"});
-  if (await page.locator(selector).isVisible()) await page.locator(selector).click();
-  await page.locator(nextSelector+":visible").waitFor({state:"visible"});
+  await page.locator("#treeRoot").getByRole("button",{name:action,exact:true}).click();
+  const choice=page.locator(selector+":visible");
+  const next=page.locator(".vaultDialogOverlay:has(#syncSetupTitle)").locator(nextSelector+":visible");
+  await choice.or(next).first().waitFor({state:"visible"});
+  if (await choice.isVisible()) await choice.click();
+  await next.waitFor({state:"visible"});
 }
 async function we01VisibleCreate(page) {
   await page.evaluate(async()=>{
@@ -777,8 +794,10 @@ async function we01VisibleCreate(page) {
   });
   try{
     await we01Door(page,"New","#cmdNewSyncedPocket",".vaultDialogCreateAccount");
-    await page.getByRole("button",{name:"Create blank fictional Pocket",exact:true}).click();
-    const next=page.getByRole("button",{name:"Continue setup",exact:true});
+    const dialog=page.locator(".vaultDialogOverlay:has(#syncSetupTitle)");
+    await dialog.getByRole("button",{name:"Create blank fictional Pocket",exact:true}).click();
+    console.log("WE01_WRITING_ENTRY create-selected");
+    const next=dialog.getByRole("button",{name:"Continue setup",exact:true});
     const paper=page.getByRole("button",{name:"Write a thought",exact:true});
     for(let step=0;step<10;step++){
       await next.or(paper).first().waitFor({state:"visible"});
@@ -792,6 +811,7 @@ async function we01VisibleCreate(page) {
     }
     await paper.waitFor({state:"visible"});
     await page.locator(".vaultDialogOverlay:has(#syncSetupTitle)").waitFor({state:"hidden"});
+    console.log("WE01_WRITING_ENTRY blank-ready");
     return await page.evaluate(()=>window.__we01TakePrf());
   }finally{
     await page.evaluate(()=>window.__we01TakePrf?.()).catch(()=>{});
@@ -820,7 +840,10 @@ async function we01VisibleOpen(reader,writer,prf){
   },prf);
   try{
     await we01Door(reader.page,"Open","#cmdOpenSyncedPocket",".vaultDialogPrimary");
-    await reader.page.getByRole("button",{name:"Open synced Pocket",exact:true}).click();
+    // Open may pass through the existing asynchronous recovery discovery.
+    // Wait for the actual Sync dialog action, not any hidden vault button.
+    await reader.page.locator(".vaultDialogOverlay:has(#syncSetupTitle)")
+      .getByRole("button",{name:"Open synced Pocket",exact:true}).click();
     await reader.page.locator(".we01PaperPreview .row[data-node-id]").first().waitFor({state:"visible"});
     await reader.page.locator(".vaultDialogOverlay:has(#syncSetupTitle)").waitFor({state:"hidden"});
   }finally{

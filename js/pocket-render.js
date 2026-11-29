@@ -1,11 +1,13 @@
 /* Empty state, tree rendering, overflow labels, add/rename/delete commands. */
 
-// Presentation-only preview. The URL is not an authority or data-access grant.
-function workingEditionPaperPreview() {
+// Presentation-only opt-in, fixed for the page lifetime. A fragment never
+// reaches the reviewed static HTTP boundary; it grants no service authority.
+const we01PaperPreviewEnabled = (() => {
   const loc = globalThis.location;
   return loc?.protocol === "https:" && loc.hostname === "localhost"
-    && new URLSearchParams(loc.search).get("we01-fictional") === "1";
-}
+    && loc.pathname === "/" && loc.search === "" && loc.hash === "#we01-fictional";
+})();
+function workingEditionPaperPreview() { return we01PaperPreviewEnabled; }
 
 function buildEmptyState(queryText = "", focusRoot = null) {
   const li = document.createElement("li");
