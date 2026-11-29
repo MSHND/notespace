@@ -445,7 +445,38 @@
           if (activeAdmission) activeAdmission.candidate = null;
           const prepared = await editor.prepareWorkingSet(...args);
           if (!activeAdmission || prepared?.outcome !== "prepared") return prepared;
-          const bytes = await materializeCandidate(activeAdmission.candidate, activeAdmission.baseSession);
+          let bytes = await materializeCandidate(activeAdmission.candidate, activeAdmission.baseSession);
+          // Canon provenance is protected material, not an editor-supplied extra.
+          // Verify it exactly before comparing the entire ordinary document.
+          const edition = args[2], canon = prepared.workingEdition;
+          if (edition !== null && edition !== undefined) {
+            const core = global.PocketStarlingLogicalEditShadow;
+            const reject = () => Object.freeze({ outcome: "admission-rejected", reason: "semantic-equivalence-mismatch" });
+            try {
+              const document = bytes && JSON.parse(bytes);
+              const expected = JSON.parse(activeAdmission.expectedBytes);
+              const key = core?.WE01_CANON_KEY;
+              const metadata = document?.dataExtras?.[key];
+              if (!key || !isObject(document?.dataExtras) || !isObject(expected?.dataExtras)
+                  || Object.hasOwn(expected.dataExtras, key)
+                  || !core.validEditionMetadata(canon, prepared.binding.syncedPocketId)
+                  || !core.validEditionMetadata(metadata, prepared.binding.syncedPocketId)
+                  || canon.lastChange.changeId !== edition.changeId
+                  || !sameHead(canon.lastChange.originalHead, prepared.expectedHead)
+                  || !sameHead(prepared.expectedHead, activeAdmission.expectedHead)
+                  || metadata.units.length !== document.nodes.length
+                  || !document.nodes.every(node => metadata.units.some(row => row.nodeId === node.id))) return reject();
+              const actualCanon = logical.canonical(metadata), intendedCanon = logical.canonical(canon);
+              if (!actualCanon.ok || !intendedCanon.ok || actualCanon.bytes !== intendedCanon.bytes) return reject();
+              const projected = { ...document, dataExtras: { ...document.dataExtras } };
+              delete projected.dataExtras[key];
+              const canonical = logical.canonical(projected);
+              if (!canonical?.ok) return reject();
+              bytes = canonical.bytes;
+            } catch (_error) { return reject(); }
+          } else if (canon !== undefined) {
+            return Object.freeze({ outcome: "admission-rejected", reason: "semantic-equivalence-mismatch" });
+          }
           if (!bytes || bytes !== activeAdmission.expectedBytes) {
             return Object.freeze({ outcome: "admission-rejected", reason: "semantic-equivalence-mismatch" });
           }
@@ -454,6 +485,9 @@
             return Object.freeze({ outcome: "admission-rejected", reason: "semantic-equivalence-mismatch" });
           }
           const result = { ...prepared };
+          if (canon !== undefined) Object.defineProperty(result, "workingEdition", {
+            value: canon, enumerable: false, configurable: false, writable: false,
+          });
           if (Array.isArray(prepared.p170DeleteRetentions)) {
             Object.defineProperty(result, "p170DeleteRetentions", {
               value: prepared.p170DeleteRetentions, enumerable: false, configurable: false, writable: false,

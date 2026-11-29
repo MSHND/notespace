@@ -221,6 +221,12 @@ function transportFor(remote) {
         return { status: 200, body: { ...common, ok: true, head: plain(remote.head) } };
       }
       if (route === "readShadowHead") {
+        // This existing fixture represents a legacy owner. Model the explicit
+        // service mode response rather than weakening client fail-closed checks.
+        if (body.workingEdition === "mode") {
+          assert.deepEqual(Object.keys(body).sort(), ["apiVersion", "operationId", "syncedPocketId", "workingEdition"].sort());
+          return { status: 200, body: { ...common, ok: true, restricted: false } };
+        }
         return { status: 200, body: { ...common, ok: true, head: remote.head ? plain(remote.head) : null } };
       }
       if (route === "compareAndSetShadowHead") {

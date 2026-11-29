@@ -127,6 +127,60 @@ async function openWithSyncedFixturePasskey(reader, writer, prf, closeWriter = f
   }, prf);
 }
 
+// Fixed public diagnostic codes and HTTP status only; never emit request
+// bodies, passkey material, identifiers, content or arbitrary errors.
+const SAFE_WE01_REASONS = new Set(["starling-save-unsettled","starling-save-preparation-invalid","starling-save-local-confirmation-unsettled","starling-reentry-required","starling-cutover-adoption-ineligible","starling-cutover-bootstrap-failed","starling-cutover-preparation-invalid","starling-cutover-authority-unavailable","additional-device-open-failed","owner-adoption-failed","account-fresh-passkey-required","additional-device-target-stale","additional-device-target-dirty","service-session-invalid","service-session-expired","service-webauthn-failed","service-authorisation-failed","service-request-invalid","service-storage-failed","service-state-invalid"]);
+const SAFE_WE01_STAGES = new Set(["pre-authority","authority-read","reentry-validated","payload-prepared","captured","prepared","objects-present","cas-ambiguous","conflict","remote-proved","accepted"]);
+async function diagnoseWe01(client, start, kind, reason) {
+  const safe = value => SAFE_WE01_REASONS.has(value) ? value : "other";
+  const stage = await client.page.evaluate(() =>
+    window.PocketStarlingSaveDiagnostic?.getLatest()?.highestStage ?? null).catch(() => null);
+  console.log("WE01_DIAG " + kind + " reason=" + safe(reason)
+    + " stage=" + (SAFE_WE01_STAGES.has(stage) ? stage : "other"));
+  const names = ["beginAuthentication","finishAuthentication","readShadowHead","compareAndSetShadowHead","putOpaqueObject","objectPresence","getOpaqueObject","readPersistenceAuthority","commitStarlingAuthorityAdoption"];
+  for (const item of client.responses.slice(start).filter(x => x.response.status() >= 400).slice(0, 12)) {
+    const name = names.find(key => ROUTES[key] === item.route) || "other";
+    let code = "other";
+    try { code = safe((await item.response.json())?.reason); } catch (_error) {}
+    console.log("WE01_DIAG http route=" + name + " status=" + item.response.status() + " reason=" + code);
+  }
+}
+
+// CDP copies the virtual passkey without synchronising its counter back to
+// the original. Advance only the original virtual authenticator by local
+// assertions; do not change real service verification, credentials or session.
+async function synchroniseVirtualCounter(writer, reader) {
+  const read = async client => (await client.cdp.send("WebAuthn.getCredentials", {
+    authenticatorId: client.authenticatorId,
+  })).credentials;
+  const [old, newer] = await Promise.all([read(writer), read(reader)]);
+  assert.equal(old.length, 1); assert.equal(newer.length, 1);
+  assert.ok(old[0].credentialId === newer[0].credentialId, "same fictional passkey identity");
+  assert.ok(Number.isSafeInteger(old[0].signCount) && Number.isSafeInteger(newer[0].signCount));
+  const delta = Math.max(0, newer[0].signCount - old[0].signCount);
+  assert.ok(delta <= 8, "bounded virtual passkey counter drift");
+  console.log("WE01_DIAG counter drift=" + (delta > 0 ? "yes" : "no"));
+  const before = writer.responses.length;
+  if (delta) {
+    await writer.page.bringToFront();
+    await writer.page.evaluate(async ({ id, count }) => {
+      const raw = Uint8Array.from(atob(id.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
+      for (let i = 0; i < count; i++) {
+        const credential = await navigator.credentials.get({ publicKey: {
+          challenge: crypto.getRandomValues(new Uint8Array(32)), rpId: "localhost",
+          allowCredentials: [{ id: raw, type: "public-key" }], userVerification: "required",
+        } });
+        if (!credential) throw new Error("Virtual counter advance failed");
+      }
+    }, { id: old[0].credentialId, count: delta });
+  }
+  const updated = await read(writer);
+  assert.equal(updated.length, 1);
+  assert.ok(updated[0].credentialId === old[0].credentialId, "virtual credential unchanged");
+  assert.ok(updated[0].signCount >= newer[0].signCount, "virtual counter caught up");
+  assert.equal(writer.responses.length, before, "counter simulation must not call service");
+}
+
 function contents(page) {
   return page.evaluate(() => state.nodes.slice().sort((a, b) => a.order - b.order)
     .map(({ id, parentId, label, details }) => ({ id, parentId, label, details })));
@@ -352,8 +406,11 @@ test("WE01 diagnostic: actual connected root capture, cancel, child connection, 
   const edited = expected.map(row => row.id === root ? { ...row, label: "Email electrician." } : row);
   assert.deepEqual(byIdentity(await contents(b.page)), byIdentity(edited));
   const h4 = await saveAndObserve(b, sql, activated.pocket, h3);
+  await synchroniseVirtualCounter(a, b);
   await a.page.reload();
+  const finalOpenStart = a.responses.length;
   const finalOpen = await a.page.evaluate(() => PocketSyncActiveIntegration.openExisting());
+  if (!finalOpen.ok) await diagnoseWe01(a, finalOpenStart, "legacy-open", finalOpen.reason);
   assert.equal(finalOpen.ok, true, `Writer reopen: ${finalOpen.reason}`);
   assert.deepEqual(byIdentity(await contents(a.page)), byIdentity(edited));
   assert.deepEqual(await sqlState(sql, activated.pocket), h4);
@@ -526,7 +583,9 @@ test("WE01 restricted new owner: permanent identity, atomic receipt, independent
   await typeAndCommit(a.page,child,"Ask about downstairs lighting.");
   const save=async client=>{
     const start=client.responses.length;
-    const result=await client.page.evaluate(async()=>{const r=await exportTree({returnDetails:true,downloadFallback:false});return {ok:r.ok,dirty:hasPocketUnsavedChanges()};});
+    const detailed=await client.page.evaluate(async()=>{const r=await exportTree({returnDetails:true,downloadFallback:false});return {ok:r.ok,dirty:hasPocketUnsavedChanges(),reason:window.PocketStarlingSaveDiagnostic?.getLatest()?.failureCode ?? null};});
+    const result={ok:detailed.ok,dirty:detailed.dirty};
+    if (!result.ok || result.dirty) await diagnoseWe01(client,start,"restricted-save",detailed.reason);
     assert.deepEqual(result,{ok:true,dirty:false});
     const calls=client.responses.slice(start);
     const settlements=calls.filter(x=>x.route===ROUTES.compareAndSetShadowHead&&x.response.request().postDataJSON().workingEdition==="settle");

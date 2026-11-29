@@ -363,6 +363,8 @@ into a user-facing failure.
     if (restricted && ((["cas-ambiguous","conflict"].includes(value.phase) !== value.casMayHaveRun)
         || (descriptor ? (!value.changeDigest || !value.canonBinding
           || !global.PocketStarlingLogicalEditShadow?.validEditionMetadata(value.canonBinding,descriptor.syncedPocketId)
+          || !validSemanticFingerprint(descriptor.semanticFingerprint)
+          || descriptor.semanticFingerprint !== value.targetFingerprint
           || value.canonBinding.lastChange.changeId !== value.changeId
           || !sameHead(value.canonBinding.lastChange.originalHead,expectedHead))
           : value.changeDigest !== null || value.canonBinding !== null))) return null;
@@ -1331,6 +1333,8 @@ into a user-facing failure.
         if (!restricted) return Object.freeze({descriptor,deleteRetention});
         const canonBinding = prepared.workingEdition;
         if (!global.PocketStarlingLogicalEditShadow?.validEditionMetadata(canonBinding,descriptor.syncedPocketId)
+            || !validSemanticFingerprint(descriptor.semanticFingerprint)
+            || descriptor.semanticFingerprint !== witness.targetFingerprint
             || canonBinding.lastChange.changeId !== witness.changeId
             || !sameHead(canonBinding.lastChange.originalHead,witness.expectedHead)) return null;
         const changeDigest = await restrictedChangeDigest(witness,descriptor);
@@ -1382,11 +1386,15 @@ into a user-facing failure.
       const hasSemanticFingerprint = Object.prototype.hasOwnProperty.call(
         witness.descriptor, "semanticFingerprint"
       );
-      const proved = restricted ? await proveRestrictedOpened(opened,candidateHead,witness,expectedBytes)
-        : hasSemanticFingerprint
+      if (restricted) {
+        if (!await proveRestrictedOpened(opened,candidateHead,witness,expectedBytes)) return false;
+      } else {
+        const proved = hasSemanticFingerprint
           ? proveBoundedCommittedCandidate(opened, candidateHead, witness)
           : await proveOpened(opened, candidateHead, witness.targetFingerprint, expectedBytes);
-      if (!proved || !base.isSyncedOwnerSaveSessionCurrent(current.session)) return false;
+        if (!proved) return false;
+      }
+      if (!base.isSyncedOwnerSaveSessionCurrent(current.session)) return false;
       const receipt = witness.deleteContinuity && witness.deleteRetention
         ? freeze({ schema: DELETE_RECEIPT_SCHEMA, syncedPocketId: currentPrivate()?.owner.syncedPocketId,
           nodeId: witness.deleteContinuity.nodeId, retainedIndex: witness.deleteRetention.retainedIndex,
