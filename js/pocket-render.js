@@ -347,17 +347,29 @@ function renderTree(options = {}) {
     ].filter(Boolean).join("\n").toLowerCase();
   }
 
-  function matches(node) {
-    if (!filtering) return true;
+  // These derived results live only for this authorised render. A new
+  // render after a query, content, context or session change starts fresh.
+  const matchResults = new Map();
+  const descendantResults = new Map();
+
+  function evaluateMatch(node) {
     return orderedFilterWordPrefixMatch(query, nodeSearchText(node));
   }
 
-  function hasVisibleDesc(nodeId) {
-    const kids = byParent.get(nodeId) || [];
-    for (const kid of kids) {
-      if (matches(kid) || hasVisibleDesc(kid.id)) return true;
+  function matches(node) {
+    if (!filtering) return true;
+    if (!matchResults.has(node)) {
+      matchResults.set(node, evaluateMatch(node));
     }
-    return false;
+    return matchResults.get(node);
+  }
+
+  function hasVisibleDesc(nodeId) {
+    if (descendantResults.has(nodeId)) return descendantResults.get(nodeId);
+    const kids = byParent.get(nodeId) || [];
+    const result = kids.some(kid => matches(kid) || hasVisibleDesc(kid.id));
+    descendantResults.set(nodeId, result);
+    return result;
   }
 
   function depthIndentPx(depth) {
