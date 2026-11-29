@@ -654,6 +654,13 @@ function addItemsFromPrimaryAction() {
     return;
   }
 
+  const provisionalContinuity = typeof captureNewInlineProvisionalContinuity === "function"
+    ? captureNewInlineProvisionalContinuity()
+    : null;
+  if (!provisionalContinuity) {
+    setStatus("Could not safely start a new item.", "warn");
+    return;
+  }
   const newTopNode = {
     id: makeId("node"),
     parentId: "root",
@@ -670,6 +677,7 @@ function addItemsFromPrimaryAction() {
     originalLabel: "",
     afterId: "",
     parentId: "root",
+    provisionalContinuity,
   });
   setStatus("Caught. Type, then Enter.", "ok");
 }
