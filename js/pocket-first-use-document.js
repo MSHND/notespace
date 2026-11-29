@@ -154,8 +154,9 @@ with their existing owners.
     ];
   }
 
-  function buildFreshPayload(writtenAt = canonicalNow()) {
-    const nodes = buildFirstUseNodes(writtenAt);
+  function buildFreshPayload(writtenAt = canonicalNow(), initialDocument = "starter") {
+    if (!["starter", "blank"].includes(initialDocument)) throw new Error("Invalid fresh document choice.");
+    const nodes = initialDocument === "blank" ? [] : buildFirstUseNodes(writtenAt);
     return {
       schema: "portal.export.v1",
       exportedAt: writtenAt,

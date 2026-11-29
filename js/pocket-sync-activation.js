@@ -422,11 +422,13 @@ without adding UI, a live synced owner, background work, or deployment state.
   }
 
   function validateOwnerlessActivateOptions(input) {
-    const value = exactObject(input, [
-      "activationMode", "accountPath", "syncedPocketId", "deviceId",
-    ], "ownerless-activation-input-invalid");
+    const fields = ["activationMode", "accountPath", "syncedPocketId", "deviceId"];
+    const hasInitialDocument = isObject(input) && Object.hasOwn(input, "initialDocument");
+    if (hasInitialDocument) fields.push("initialDocument");
+    const value = exactObject(input, fields, "ownerless-activation-input-invalid");
     if (value.activationMode !== "ownerless-first-create"
-        || !["existing-unbound", "new-account"].includes(value.accountPath)) {
+        || !["existing-unbound", "new-account"].includes(value.accountPath)
+        || (hasInitialDocument && (value.accountPath !== "new-account" || value.initialDocument !== "blank"))) {
       throw activationError("ownerless-activation-input-invalid");
     }
     return Object.freeze({
@@ -434,6 +436,7 @@ without adding UI, a live synced owner, background work, or deployment state.
       accountPath: value.accountPath,
       syncedPocketId: identifier(value.syncedPocketId, "ownerless-activation-input-invalid"),
       deviceId: identifier(value.deviceId, "ownerless-activation-input-invalid"),
+      ...(hasInitialDocument ? { initialDocument: "blank" } : {}),
     });
   }
 
@@ -1311,6 +1314,34 @@ without adding UI, a live synced owner, background work, or deployment state.
         : safeFailure(reason, extra);
     }
 
+    // A new account alone does not establish an empty document. Authenticate
+    // the exact staged ciphertext that will be sent, including on resume.
+    // This client-side source marker is not a grant of service authority.
+    async function authenticatedEmptyOwnerlessSource(execution) {
+      if (execution.draft.schemaVersion !== 2
+          || execution.draft.activationMode !== "ownerless-first-create"
+          || execution.draft.accountPath !== "new-account"
+          || typeof config.contentService.conditionalUploadNewEmptyOwnerless !== "function") return false;
+      const device = execution.record;
+      const content = execution.draft.content;
+      const bundle = await checked(execution, config.crypto.openMasterKeyBundle(
+        device.deviceEnvelope.record, device.deviceWrappingKey, device.deviceEnvelope.context, []
+      ));
+      const payload = await checked(execution, config.crypto.openContent(
+        content.record, bundle.masterKey, content.context
+      ));
+      try {
+        exactObject(payload, ["schema", "exportedAt", "writtenAt", "mainThoughtTree", "mainThoughtTreeTombstones", "data"],
+          "ownerless-activation-state-invalid");
+        exactObject(payload.data, ["mainThoughtTree", "mainThoughtTreeTombstones"], "ownerless-activation-state-invalid");
+        const empty = value => Array.isArray(value) && value.length === 0;
+        return payload.schema === "portal.export.v1" && canonicalTime(payload.writtenAt)
+          && payload.exportedAt === payload.writtenAt
+          && empty(payload.mainThoughtTree) && empty(payload.mainThoughtTreeTombstones)
+          && empty(payload.data.mainThoughtTree) && empty(payload.data.mainThoughtTreeTombstones);
+      } catch (_error) { return false; }
+    }
+
     async function commitContent(execution) {
       if (stageAtLeast(execution.draft, "content-committed")) return null;
       if (execution.draft.pendingOperation === "content-conflict") {
@@ -1328,9 +1359,8 @@ without adding UI, a live synced owner, background work, or deployment state.
       }
       let response;
       try {
-        const newEmpty = execution.draft.activationMode === "ownerless-first-create"
-          && execution.draft.accountPath === "new-account";
-        const upload = newEmpty && typeof config.contentService.conditionalUploadNewEmptyOwnerless === "function"
+        const newEmpty = await authenticatedEmptyOwnerlessSource(execution);
+        const upload = newEmpty
           ? config.contentService.conditionalUploadNewEmptyOwnerless : config.contentService.conditionalUpload;
         response = await checked(execution, upload.call(config.contentService, {
           apiVersion: 1,
@@ -2122,7 +2152,9 @@ without adding UI, a live synced owner, background work, or deployment state.
         await ensureCurrent(execution);
         let payload;
         try {
-          payload = firstUse.buildFreshPayload(validateTimestamp(config.now));
+          payload = options.initialDocument === "blank"
+            ? firstUse.buildFreshPayload(validateTimestamp(config.now), "blank")
+            : firstUse.buildFreshPayload(validateTimestamp(config.now));
         } catch (_error) {
           return ownerlessFailure("ownerless-first-use-failed");
         }

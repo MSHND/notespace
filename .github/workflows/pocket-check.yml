@@ -114,7 +114,7 @@ jobs:
 
 
   we01-fictional:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/development/working-edition' && github.event.head_commit.message == 'WE01-FICTIONAL-RUN-3'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/development/working-edition' && github.event.head_commit.message == 'WE01-FICTIONAL-RUN-4'
     name: WE01 fictional / ${{ matrix.witness }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -165,7 +165,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$WE01_SHA"
-          test "$(git log -1 --format=%B)" = "WE01-FICTIONAL-RUN-3"
+          test "$(git log -1 --format=%B)" = "WE01-FICTIONAL-RUN-4"
           test "$(git rev-parse --is-shallow-repository)" = false
           test -z "$(git status --porcelain)"
           case "$(node --version)" in v24.*) ;; *) exit 1 ;; esac

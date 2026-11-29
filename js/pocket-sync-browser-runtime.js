@@ -854,7 +854,7 @@
         && result.locallyDurable === true;
     }
 
-    async function stageOwnerlessStart(accountPath, syncedPocketId, deviceId) {
+    async function stageOwnerlessStart(accountPath, syncedPocketId, deviceId, blank = false) {
       let staged;
       try {
         staged = await orchestrator.activate(ownerlessActivateDependencies(), {
@@ -862,6 +862,7 @@
           accountPath,
           syncedPocketId,
           deviceId,
+          ...(blank ? { initialDocument: "blank" } : {}),
         });
       } catch (_error) {
         return ownerlessStartFailure("ownerless-local-staging-failed");
@@ -898,7 +899,9 @@
     }
 
     async function startOwnerlessFirstCreate(input) {
-      if (!exactKeys(input, ["accountPath"])
+      const blank = exactKeys(input, ["accountPath", "initialDocument"])
+        && input.accountPath === "new-account" && input.initialDocument === "blank";
+      if ((!exactKeys(input, ["accountPath"]) && !blank)
           || !["existing-unbound", "new-account"].includes(input.accountPath)) {
         return ownerlessStartFailure("invalid-ownerless-first-create-input");
       }
@@ -1024,7 +1027,7 @@
         return ownerlessStartFailure("first-create-authentication-failed");
       }
 
-      const staged = await stageOwnerlessStart("new-account", syncedPocketId, deviceId);
+      const staged = await stageOwnerlessStart("new-account", syncedPocketId, deviceId, blank);
       if (!exactOwnerlessStaged(staged, "new-account", syncedPocketId, deviceId)) {
         return staged;
       }

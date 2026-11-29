@@ -19,11 +19,39 @@ const SEED = ["alpha", "beta", "restore"].map((id) => ({
   id, label: `Research ${id}`, details: `Synthetic notes for ${id}`, children: [],
 }));
 
-async function openBrowser(browser, origin) {
+async function installNativeAckFault(page) {
+  // Fault the acknowledgement of the actual native browser fetch, not a
+  // second APIRequestContext request that may change browser-only headers.
+  await page.addInitScript(({casPath}) => {
+    const nativeFetch = window.fetch.bind(window);
+    let armed = false, status = null, reason = "other";
+    const safe = new Set(["service-origin-rejected","service-request-context-invalid","service-session-invalid","service-session-expired","service-authorisation-failed","service-persistence-authority-transition-active","service-request-invalid","service-storage-failed","service-state-invalid","service-operation-reuse"]);
+    window.__we01NativeAckFault = Object.freeze({
+      arm() { armed = true; status = null; reason = "other"; },
+      stop() { armed = false; return {status, reason}; },
+    });
+    window.fetch = async (input, init) => {
+      if (!armed || typeof input !== "string" || init?.method !== "POST") return nativeFetch(input, init);
+      const url = new URL(input, location.href);
+      if (url.origin !== location.origin || url.pathname !== casPath) return nativeFetch(input, init);
+      const response = await nativeFetch(input, init);
+      status = response.status;
+      if (status !== 200) {
+        try { const code = (await response.json())?.reason; if (safe.has(code)) reason = code; } catch (_error) {}
+      } else {
+        try { await response.body?.cancel(); } catch (_error) {}
+      }
+      throw new TypeError("WE01 fictional acknowledgement unavailable");
+    };
+  }, {casPath: SERVICE_ROOT + ROUTES.compareAndSetShadowHead});
+}
+
+async function openBrowser(browser, origin, nativeAckFault = false) {
   const context = await browser.newContext({ ignoreHTTPSErrors: true });
   await context.route("**/*", (route) => new URL(route.request().url()).origin === origin
     ? route.continue() : route.abort());
   const page = await context.newPage();
+  if (nativeAckFault) await installNativeAckFault(page);
   const cdp = await context.newCDPSession(page);
   await cdp.send("WebAuthn.enable");
   const { authenticatorId } = await cdp.send("WebAuthn.addVirtualAuthenticator", {
@@ -412,30 +440,7 @@ test("WE01 diagnostic: actual connected root capture, cancel, child connection, 
   assert.deepEqual(byIdentity(await contents(b.page)), byIdentity(edited));
   const h4 = await saveAndObserve(b, sql, activated.pocket, h3);
   await synchroniseVirtualCounter(a, b);
-  // Fault the acknowledgement of the actual native browser fetch, not a
-  // second APIRequestContext request that may change browser-only headers.
-  await a.page.addInitScript(({casPath}) => {
-    const nativeFetch = window.fetch.bind(window);
-    let armed = false, status = null, reason = "other";
-    const safe = new Set(["service-origin-rejected","service-request-context-invalid","service-session-invalid","service-session-expired","service-authorisation-failed","service-persistence-authority-transition-active","service-request-invalid","service-storage-failed","service-state-invalid","service-operation-reuse"]);
-    window.__we01NativeAckFault = Object.freeze({
-      arm() { armed = true; status = null; reason = "other"; },
-      stop() { armed = false; return {status, reason}; },
-    });
-    window.fetch = async (input, init) => {
-      if (!armed || typeof input !== "string" || init?.method !== "POST") return nativeFetch(input, init);
-      const url = new URL(input, location.href);
-      if (url.origin !== location.origin || url.pathname !== casPath) return nativeFetch(input, init);
-      const response = await nativeFetch(input, init);
-      status = response.status;
-      if (status !== 200) {
-        try { const code = (await response.json())?.reason; if (safe.has(code)) reason = code; } catch (_error) {}
-      } else {
-        try { await response.body?.cancel(); } catch (_error) {}
-      }
-      throw new TypeError("WE01 fictional acknowledgement unavailable");
-    };
-  }, {casPath: SERVICE_ROOT + ROUTES.compareAndSetShadowHead});
+  await installNativeAckFault(a.page);
   await a.page.reload();
   const finalOpenStart = a.responses.length;
   const finalOpen = await a.page.evaluate(() => PocketSyncActiveIntegration.openExisting());
@@ -528,7 +533,7 @@ async function createRestrictedOwner(page) {
       return credential;
     };
     try {
-      let result = await PocketSyncActiveIntegration.startOwnerlessFirstCreate({accountPath:"new-account"});
+      let result = await PocketSyncActiveIntegration.startOwnerlessFirstCreate({accountPath:"new-account",initialDocument:"blank"});
       if (!result.ok || !result.activationId) throw new Error("Ownerless start: " + result.reason);
       const activationId = result.activationId;
       const visited = new Set();
@@ -611,6 +616,28 @@ test("WE01 restricted new owner: permanent identity, atomic receipt, independent
   assert.equal(initial.record.workingEdition.policyId,policyId);
   assert.equal(initial.record.workingEdition.stage,"setup");
   assert.equal(initial.record.revision,1);
+  // Independently read and authenticate the actual uploaded revision 1,
+  // rather than treating the initially empty editor as proof of genesis.
+  const initialContent=await a.page.evaluate(async id=>{
+    await PocketSyncDeviceStore.open();
+    const record=await PocketSyncDeviceStore.readPocket(id);
+    const bundle=await PocketSyncCrypto.openMasterKeyBundle(record.deviceEnvelope.record,
+      record.deviceWrappingKey,record.deviceEnvelope.context,[]);
+    const transport=PocketSyncRemoteClient.createBrowserJsonTransport({serviceRoot:"/pocket-sync/v1"});
+    const remote=await PocketSyncRemoteClient.createContentService({transport}).downloadEncryptedRecord({
+      apiVersion:1,operationId:crypto.randomUUID(),syncedPocketId:id,revision:1
+    });
+    const payload=await PocketSyncCrypto.openContent(remote.encryptedRecord,bundle.masterKey,record.content.context);
+    const local=await PocketSyncCrypto.openContent(record.content.record,bundle.masterKey,record.content.context);
+    const normalised=normaliseInput(payload);
+    const empty=value=>Array.isArray(value)&&value.length===0;
+    return {revision:remote.revision,localRevision:record.content.context.revision,
+      same:JSON.stringify(payload)===JSON.stringify(local),
+      schema:payload.schema,blank:empty(payload.mainThoughtTree)&&empty(payload.mainThoughtTreeTombstones)
+        &&empty(payload.data?.mainThoughtTree)&&empty(payload.data?.mainThoughtTreeTombstones)
+        &&empty(normalised.nodes)&&empty(normalised.tombstones)};
+  },pocket);
+  assert.deepEqual(initialContent,{revision:1,localRevision:1,same:true,schema:"portal.export.v1",blank:true});
   assert.deepEqual(await contents(a.page),[]);
   const root=await beginRootCapture(a.page);
   await typeAndCommit(a.page,root,"Call electrician.");
@@ -635,12 +662,17 @@ test("WE01 restricted new owner: permanent identity, atomic receipt, independent
   };
   const first=await save(a);
   const canonA=await readRestrictedCanon(a.page,pocket);
+  assert.equal(first.sent.expectedHead.revision,1);
+  assert.equal(first.head.revision,2);
+  assert.deepEqual(canonA.metadata.lastChange.originalHead,first.sent.expectedHead);
+  assert.equal(canonA.metadata.units.length,2);
+  assert.equal(canonA.nodes.length,2);
   assert.deepEqual(canonA.head,first.head);
   const rootA=canonA.metadata.units.find(x=>x.nodeId===root);
   const childA=canonA.metadata.units.find(x=>x.nodeId===child);
   assert.ok(rootA.unitId!==root&&childA.unitId!==child&&rootA.unitId!==childA.unitId);
   assert.equal(canonA.nodes.find(x=>x.id===child).parentId,root);
-  const b=await openBrowser(browser,origin);
+  const b=await openBrowser(browser,origin,true);
   assert.equal((await b.context.cookies(origin)).length,0);
   assert.equal(await deviceId(b.page,pocket),null);
   assert.deepEqual(await contents(b.page),[]);
@@ -668,18 +700,22 @@ test("WE01 restricted new owner: permanent identity, atomic receipt, independent
     settleCount++;
     if(settleCount!==1)return route.abort();
     lostRequest=request;
-    const response=await route.fetch({maxRedirects:0});
-    try{assert.equal(response.status(),200);}finally{await response.dispose();await route.abort();}
+    await route.continue();
   };
   const dropReceipt=route=>route.request().postDataJSON().workingEdition==="receipt"?route.abort():route.continue();
   await b.page.evaluate(id=>{state.selectedId=id;renameSelected();},root);
   await typeAndCommit(b.page,root,"Message electrician.");
   await b.page.route(casUrl,dropAck);
   await b.page.route(readUrl,dropReceipt);
-  let unsettled;
+  await b.page.evaluate(()=>window.__we01NativeAckFault.arm());
+  let unsettled,nativeAck;
   try{
     unsettled=await b.page.evaluate(async()=>{const r=await exportTree({returnDetails:true,downloadFallback:false});return {ok:r.ok,dirty:hasPocketUnsavedChanges()};});
-  }finally{await b.page.unroute(casUrl,dropAck);await b.page.unroute(readUrl,dropReceipt);}
+  }finally{
+    try{nativeAck=await b.page.evaluate(()=>window.__we01NativeAckFault.stop());}
+    finally{await b.page.unroute(casUrl,dropAck);await b.page.unroute(readUrl,dropReceipt);}
+  }
+  assert.equal(nativeAck.status,200,"Require native restricted settlement before dropping ACK");
   assert.equal(settleCount,1);
   assert.deepEqual(unsettled,{ok:false,dirty:true});
   const committed=await observeRestrictedReceipt(sql,pocket,lostRequest);
