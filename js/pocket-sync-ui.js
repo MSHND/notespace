@@ -499,7 +499,16 @@
           && validOwnerlessIdentifier(result.syncedPocketId)) {
         ownerlessActivationId = null;
         overlay.hidden = true;
+        // Adoption installs the authorised owner but does not mount Main.
+        // Reconcile shell visibility and render through the existing gates.
+        global.refreshMeta();
+        global.renderTree();
         refresh();
+        if (global.canShowPocketTree?.() === true) {
+          const paper = document.querySelector("#treeRoot.we01PaperPreview .we01BlankPaper .emptyStateAction");
+          if (paper instanceof global.HTMLElement) paper.focus({ preventScroll: true });
+          else global.refocusTreeNavigation?.();
+        }
         return;
       }
       if (result?.ok === true

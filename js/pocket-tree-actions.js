@@ -660,6 +660,7 @@ function focusRowByNodeId(nodeId, options = {}) {
   const id = cleanText(nodeId, 80);
   if (!id || !(el.treeRoot instanceof HTMLElement)) return;
   requestAnimationFrame(() => {
+    if (state.inlineEdit.id || window.PocketSyncUi?.isDialogOpen?.() === true) return;
     const escaped = typeof CSS?.escape === "function" ? CSS.escape(id) : id.replace(/"/g, '\\"');
     const row = el.treeRoot.querySelector(`.row[data-node-id="${escaped}"]`);
     if (row instanceof HTMLElement) {
@@ -672,6 +673,8 @@ function focusRowByNodeId(nodeId, options = {}) {
 function refocusTreeNavigation(preferredNodeId = "") {
   const id = cleanText(preferredNodeId, 80) || cleanText(state.selectedId, 80);
   requestAnimationFrame(() => {
+    // A newer editor may have opened since navigation was scheduled.
+    if (state.inlineEdit.id || window.PocketSyncUi?.isDialogOpen?.() === true) return;
     if (id && el.treeRoot instanceof HTMLElement) {
       let row = typeof getMountedMainRowForNodeId === "function"
         ? getMountedMainRowForNodeId(id)
@@ -696,6 +699,7 @@ function refocusTreeNavigation(preferredNodeId = "") {
 
 function restoreTreeNavigation(selectedId = state.selectedId) {
   requestAnimationFrame(() => {
+    if (state.inlineEdit.id || window.PocketSyncUi?.isDialogOpen?.() === true) return;
     if (el.treeWrap instanceof HTMLElement) {
       el.treeWrap.focus({ preventScroll: true });
     }

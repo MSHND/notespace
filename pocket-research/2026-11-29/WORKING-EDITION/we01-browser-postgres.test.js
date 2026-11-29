@@ -292,12 +292,36 @@ async function beginRootCapture(page) {
   });
 }
 
+async function observeEditor(page,id,phase) {
+  const observed=await page.evaluate(id=>{
+    const inputs=Array.from(document.querySelectorAll("input.labelEdit"));
+    const editor=inputs.find(input=>input.getAttribute("data-edit-id")===id);
+    return {current:state.inlineEdit.id===id,mounted:!!editor,
+      focused:!!editor&&document.activeElement===editor,
+      visible:!!editor&&editor.getClientRects().length>0&&getComputedStyle(editor).visibility==="visible",
+      single:inputs.length===1,dialog:window.PocketSyncUi?.isDialogOpen?.()===true};
+  },id);
+  console.log("WE01_EDITOR phase="+phase+" current="+observed.current+" mounted="+observed.mounted
+    +" focused="+observed.focused+" visible="+observed.visible+" single="+observed.single+" dialog="+observed.dialog);
+  return observed;
+}
 async function typeAndCommit(page, id, text) {
-  const input = page.locator("input.labelEdit").filter({ visible: true });
-  await input.waitFor({ state: "visible" });
-  assert.equal(await input.getAttribute("data-edit-id"), id);
-  await input.fill(text);
-  await input.press("Enter");
+  const input = page.locator("input.labelEdit[data-edit-id="+JSON.stringify(id)+"]").filter({ visible: true });
+  try {
+    await input.waitFor({ state: "visible" });
+    assert.equal(await input.getAttribute("data-edit-id"), id);
+    await input.fill(text);
+    // Let already queued navigation/focus callbacks settle before Enter.
+    // Do not refocus, refill, or retry: prove the same visible editor survived.
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+    const ready=await observeEditor(page,id,"before-enter");
+    assert.deepEqual(ready,{current:true,mounted:true,focused:true,visible:true,single:true,dialog:false});
+    assert.equal(await input.inputValue(),text);
+    await input.press("Enter");
+  } catch(error) {
+    await observeEditor(page,id,"failure").catch(()=>{});
+    throw error;
+  }
   assert.equal(await page.evaluate((id) => state.inlineEdit.id === id, id), false);
   const rows = await contents(page);
   assert.equal(rows.filter((row) => row.id === id).length, 1);
@@ -851,8 +875,29 @@ async function we01VisibleCreate(client) {
       await next.waitFor({state:"visible"});
       await next.click();
     }
-    await paper.waitFor({state:"visible"});
-    await page.locator(".vaultDialogOverlay:has(#syncSetupTitle)").waitFor({state:"hidden"});
+    const observePaper=async phase=>{
+      const v=await page.evaluate(()=>{
+        const button=document.querySelector("#treeRoot .we01BlankPaper .emptyStateAction");
+        return {gate:canShowPocketTree()===true,shell:document.body.classList.contains("pocketShellOpen"),
+          preview:document.querySelector("#treeRoot").classList.contains("we01PaperPreview"),
+          blank:state.nodes.length===0,mounted:!!button,
+          visible:!!button&&button.getClientRects().length>0&&getComputedStyle(button).visibility==="visible",
+          focused:!!button&&document.activeElement===button,dialog:window.PocketSyncUi?.isDialogOpen?.()===true};
+      });
+      console.log("WE01_PAPER phase="+phase+" gate="+v.gate+" shell="+v.shell+" preview="+v.preview
+        +" blank="+v.blank+" mounted="+v.mounted+" visible="+v.visible+" focused="+v.focused+" dialog="+v.dialog);
+      return v;
+    };
+    await observePaper("adopted");
+    try {
+      await paper.waitFor({state:"visible"});
+      await page.locator(".vaultDialogOverlay:has(#syncSetupTitle)").waitFor({state:"hidden"});
+      const ready=await observePaper("ready");
+      assert.deepEqual(ready,{gate:true,shell:true,preview:true,blank:true,mounted:true,visible:true,focused:true,dialog:false});
+    } catch(error) {
+      await observePaper("failure").catch(()=>{});
+      throw error;
+    }
     console.log("WE01_WRITING_ENTRY blank-ready");
     return await page.evaluate(()=>window.__we01TakePrf());
   }finally{

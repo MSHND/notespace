@@ -502,14 +502,7 @@ function renderTree(options = {}) {
       });
       input.addEventListener("blur", () => finishCommit());
       row.appendChild(input);
-      if (state.inlineEdit.autoFocus) {
-        state.inlineEdit.autoFocus = false;
-        requestAnimationFrame(() => {
-          if (!document.body.contains(input)) return;
-          input.focus({ preventScroll: true });
-          input.select();
-        });
-      }
+      // The completed render owns the single deferred editor focus below.
     } else {
       const label = document.createElement("div");
       const labelAttentionClass = attentionState === "manual_urgent" ? " urgent" : "";
@@ -654,8 +647,13 @@ function renderTree(options = {}) {
   if (state.inlineEdit.id) {
     const activeInput = el.treeRoot.querySelector(`[data-edit-id="${state.inlineEdit.id}"]`);
     if (activeInput) {
+      const editId = state.inlineEdit.id;
+      state.inlineEdit.autoFocus = false;
       requestAnimationFrame(() => {
-        activeInput.focus();
+        if (!activeInput.isConnected || state.inlineEdit.id !== editId
+            || document.activeElement === activeInput
+            || window.PocketSyncUi?.isDialogOpen?.() === true) return;
+        activeInput.focus({ preventScroll: true });
         activeInput.select();
       });
     }

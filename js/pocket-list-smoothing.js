@@ -115,6 +115,7 @@
     const id = safeClean(nodeId, 80);
     if (!id || !(el.treeRoot instanceof HTMLElement)) return;
     requestAnimationFrame(() => {
+      if (state.inlineEdit.id || window.PocketSyncUi?.isDialogOpen?.() === true) return;
       const row = findRow(id);
       if (!(row instanceof HTMLElement)) return;
       row.focus({ preventScroll: true });
