@@ -21,6 +21,8 @@ function run(label,seconds,args,check){
 }
 async function main(){
  assert.ok(process.getuid()>0&&/^we01-hosted-[a-f0-9-]{36}$/.test(e.WE01_HOSTED_POLICY_ID)&&e.WE01_HOSTED_ALPHA_SECRET.length>=32);
+ const negatives=require("./hosted-negatives.js");
+ negatives.validate();
  run("SANDBOX",40,[path.join(here,"sandbox-preflight.js")],s=>assert.match(s,/^WE01_NATIVE_CHROMIUM_SANDBOX=PASS$/m));
  run("ACL",30,[path.join(here,"observer-preflight.js")],s=>assert.match(s,/^WE01_OBSERVER_EFFECTIVE_ACL_EMPTY=PASS$/m));
  const c=new Client({connectionString:e.WE01_HOSTED_READONLY_DB,connectionTimeoutMillis:5000,statement_timeout:5000});
@@ -28,8 +30,7 @@ async function main(){
   await c.connect();
   const {rows:[r]}=await c.query("SELECT rolvaliduntil=$1::timestamptz AND rolvaliduntil>now()+interval '7 minutes' AS ok FROM pg_roles WHERE rolname=current_user",[process.env.WE01_POLICY_EXPIRES_AT]);
   assert.equal(r.ok,true);
- }finally{await c.end();}
- assert.ok(Date.parse(process.env.WE01_POLICY_EXPIRES_AT)-Date.now()>=420000);
+  assert.ok(Date.parse(process.env.WE01_POLICY_EXPIRES_AT)-Date.now()>=420000);
  // At most one invocation. No retries or baseline regressions.
  run("FUNCTIONAL",330,["--test","--test-reporter=tap","--test-name-pattern=^WE01 hosted fictional:",path.join(here,"../we01-browser-postgres.test.js")],s=>{
   assert.equal((s.match(/^ok \d+ - WE01 hosted fictional: actual gated HTTPS writing and independent persistent continuity$/gm)||[]).length,1);
@@ -37,8 +38,10 @@ async function main(){
    assert.deepEqual([...s.matchAll(new RegExp("^# "+k+" (\\d+)$","gm"))].map(m=>Number(m[1])),[n]);
   }
  });
- // Supplemental hosted negatives and actual expiry are separate mandatory
- // controller checks; this result is deliberately NOT overall G25 PASS.
- console.log("WE01_FUNCTIONAL_SELECTED=1;SUPPLEMENTAL_CONTROLS=PENDING");
+  console.log("WE01_FUNCTIONAL_SELECTED=1");
+  // Keep the already-authenticated observer connection across the real expiry.
+  // No reconnect, exported account session or second functional invocation.
+  await negatives.controls(c);
+ }finally{await c.end();}
 }
 main().catch(()=>{console.error("WE01_WITNESS=STOP");process.exitCode=1;});

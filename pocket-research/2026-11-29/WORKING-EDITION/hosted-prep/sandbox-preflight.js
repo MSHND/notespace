@@ -9,11 +9,17 @@ async function main(){
  try{
   const p=await b.newPage();
   await p.goto("chrome://sandbox",{timeout:10000});
-  const report=(await p.locator("body").innerText()).replace(/\s+/g," ");
-  // Strict positive native sandbox evidence, no inference from a successful launch.
-  assert.match(report,/Namespace Sandbox\s+Yes/i);
-  assert.match(report,/PID namespaces\s+Yes/i);
-  assert.match(report,/Seccomp-BPF sandbox\s+Yes/i);
+  // Read actual table rows, not substring matches across unrelated rows.
+  // Older upstream UI uses Namespace Sandbox/Yes; the layer-1 type UI uses
+  // Layer 1 Sandbox/Namespace. Require a unique affirmative row in each category.
+  const rows=await p.locator("tr").evaluateAll(rs=>rs.map(r=>Array.from(r.cells,c=>c.innerText.trim())));
+  const positive=(labels,values)=>{
+   const found=rows.filter(r=>r.length===2&&labels.includes(r[0]));
+   return found.length===1&&values.includes(found[0][1]);
+  };
+  assert.ok(positive(["Layer 1 Sandbox"],["Namespace"])||positive(["Namespace Sandbox"],["Yes"]));
+  assert.ok(positive(["PID namespaces"],["Yes"]));
+  assert.ok(positive(["Seccomp-BPF sandbox","Seccomp-BPF Enabled (Chrome)"],["Yes"]));
   const version=await b.newPage();
   await version.goto("chrome://version",{timeout:10000});
   const cmd=await version.locator("#command_line").innerText();

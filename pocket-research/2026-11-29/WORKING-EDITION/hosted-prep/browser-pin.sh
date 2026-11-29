@@ -16,5 +16,5 @@ const b=require(path.join(p,"browsers.json")).browsers.find(x=>x.name==="chromiu
 assert.equal(b.revision,"1187");assert.equal(b.browserVersion,"140.0.7339.16");
 NODE
 libs="$(ldd "$bin")"
-! grep -q 'not found' <<<"$libs"
+if grep -q 'not found' <<<"$libs"; then exit 1; fi
 printf 'WE01_BROWSER_DIGEST_AND_LINKAGE=PASS\n'
