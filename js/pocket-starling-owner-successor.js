@@ -458,6 +458,9 @@ into a user-facing failure.
     let stateStoreOpened = false;
     let authorityOperationOrdinal = 0;
     let ownerOperationTail = Promise.resolve();
+    // Local, noncanonical revision evidence. Associate each validated durable
+    // state with the native revision from which it was read or written.
+    const observedStateRevisions = new WeakMap();
 
     function clearPrivate() {
       privateOwner = null;
@@ -537,14 +540,18 @@ into a user-facing failure.
       } catch (_error) { return false; }
     }
 
-    async function loadDurableState() {
+    async function readDurableStateSnapshot() {
       const current = currentPrivate();
       if (!current || !await ensureStateStoreOpen()) return null;
       let stored;
       try { stored = await options.ownerStateStore.read(current.owner.syncedPocketId); }
       catch (_error) { return null; }
-      if (!stored) return null;
-      if (stored.syncedPocketId !== current.owner.syncedPocketId
+      if (!base.isSyncedOwnerSaveSessionCurrent(current.session)) return null;
+      // Only an actual native absence permits initialisation. An unavailable,
+      // invalid or undecryptable record is not an empty custody slot.
+      if (stored === null) return Object.freeze({ revision: null, plain: null });
+      if (!stored || !Number.isSafeInteger(stored.revision) || stored.revision < 1
+          || stored.syncedPocketId !== current.owner.syncedPocketId
           || stored.deviceId !== current.owner.record.deviceId) return null;
       let plain;
       try {
@@ -554,10 +561,24 @@ into a user-facing failure.
           stored.encrypted.context
         );
       } catch (_error) { return null; }
-      return validatePlainState(plain, current.owner.record);
+      if (!base.isSyncedOwnerSaveSessionCurrent(current.session)) return null;
+      const validated = validatePlainState(plain, current.owner.record);
+      if (!validated) return null;
+      observedStateRevisions.set(validated, stored.revision);
+      return Object.freeze({ revision: stored.revision, plain: validated });
     }
 
-    async function persistDurableState(plainInput) {
+    async function loadDurableState() {
+      const snapshot = await readDurableStateSnapshot();
+      return snapshot?.plain || null;
+    }
+
+    async function persistFromObservedState(prior, next) {
+      if (!prior || !next || !observedStateRevisions.has(prior)) return false;
+      return persistDurableState(next, observedStateRevisions.get(prior));
+    }
+
+    async function persistDurableState(plainInput, expectedPriorRevision = undefined) {
       const current = currentPrivate();
       if (!current || !await ensureStateStoreOpen()) return false;
       const plain = validatePlainState(plainInput, current.owner.record);
@@ -582,6 +603,8 @@ into a user-facing failure.
       try { previous = await options.ownerStateStore.read(record.syncedPocketId); }
       catch (_error) { return false; }
       if (previous && previous.deviceId !== reserved.deviceId) return false;
+      if (expectedPriorRevision !== undefined
+          && (previous === null ? null : previous?.revision) !== expectedPriorRevision) return false;
       const revision = previous ? previous.revision + 1 : 1;
       if (!Number.isSafeInteger(revision) || revision < 1) return false;
       const context = {
@@ -597,6 +620,7 @@ into a user-facing failure.
           context
         );
       } catch (_error) { return false; }
+      if (!base.isSyncedOwnerSaveSessionCurrent(current.session)) return false;
       try {
         await options.ownerStateStore.write({
           expectedRevision: previous ? previous.revision : null,
@@ -609,6 +633,8 @@ into a user-facing failure.
             encrypted: { context, record: encryptedRecord },
           },
         });
+        if (!base.isSyncedOwnerSaveSessionCurrent(current.session)) return false;
+        observedStateRevisions.set(plainInput, revision);
         return true;
       } catch (_error) { return false; }
     }
@@ -697,6 +723,7 @@ into a user-facing failure.
         const result = await options.persistenceAuthorityService.read({
           apiVersion: 1, operationId, syncedPocketId: current.owner.syncedPocketId,
         });
+        if (!base.isSyncedOwnerSaveSessionCurrent(current.session)) return null;
         return validateAuthoritySnapshot(result?.authority);
       } catch (_error) { return null; }
     }
@@ -1230,7 +1257,8 @@ into a user-facing failure.
           || !sameHead(durable.authority.adoptionHead, authority.adoptionHead)) return null;
       const opened = await freshOpen();
       if (!opened || opened.outcome !== "opened" || !opened.session
-          || !sameHead(opened.head, durable.acceptedHead)) return null;
+          || !sameHead(opened.head, durable.acceptedHead)
+          || !base.isSyncedOwnerSaveSessionCurrent(current.session)) return null;
       accepted = { token: current.session.token, generation: current.session.generation,
         sourceRevision: authority.rollbackRevision, head: opened.head, session: opened.session };
       return accepted;
@@ -1269,11 +1297,12 @@ into a user-facing failure.
     async function persistAuthoritativeWitness(durable, witness) {
       const next = authorityPlainState(durable.authority, null, durable.acceptedHead,
         null, witness, durable.acceptedDeleteReceipt);
-      return next && await persistDurableState(next) ? next : null;
+      return next && await persistFromObservedState(durable, next) ? next : null;
     }
 
     async function proveAndAcceptAuthoritative(durable, witness, expectedBytes = null) {
-      if (!witness.descriptor) return false;
+      const current = currentPrivate();
+      if (!current || !witness.descriptor) return false;
       const candidateHead = safeHead({ schema: HEAD_SCHEMA,
         revision: witness.expectedHead.revision + 1,
         sealRef: witness.descriptor.candidateSealStorageRef });
@@ -1285,16 +1314,16 @@ into a user-facing failure.
       const proved = hasSemanticFingerprint
         ? proveBoundedCommittedCandidate(opened, candidateHead, witness)
         : await proveOpened(opened, candidateHead, witness.targetFingerprint, expectedBytes);
-      if (!proved) return false;
+      if (!proved || !base.isSyncedOwnerSaveSessionCurrent(current.session)) return false;
       const receipt = witness.deleteContinuity && witness.deleteRetention
         ? freeze({ schema: DELETE_RECEIPT_SCHEMA, syncedPocketId: currentPrivate()?.owner.syncedPocketId,
           nodeId: witness.deleteContinuity.nodeId, retainedIndex: witness.deleteRetention.retainedIndex,
           acceptedHead: candidateHead, operationSequence: witness.deleteContinuity.operationSequence })
         : null;
       const next = authorityPlainState(durable.authority, null, candidateHead, null, null, receipt);
-      if (!next || !await persistDurableState(next)) return false;
-      const current = currentPrivate();
-      if (current) accepted = { token: current.session.token, generation: current.session.generation,
+      if (!next || !await persistFromObservedState(durable, next)
+          || !base.isSyncedOwnerSaveSessionCurrent(current.session)) return false;
+      accepted = { token: current.session.token, generation: current.session.generation,
         sourceRevision: durable.authority.rollbackRevision, head: candidateHead, session: opened.session };
       return true;
     }
@@ -1348,6 +1377,7 @@ into a user-facing failure.
       witness = freeze({ ...witness, phase: "cas-ambiguous", casMayHaveRun: true });
       durable = await persistAuthoritativeWitness(durable, witness);
       if (!durable) return false;
+      if (!base.isSyncedOwnerSaveSessionCurrent(current.session)) return false;
       callState.casAttempted = true;
       let headResult;
       try { headResult = await coordinator.attemptHead(witness.descriptor, witness.authorityRevision); }
@@ -1382,6 +1412,8 @@ into a user-facing failure.
     }
 
     async function savePreparedStarling(payload, preparation, authority, durable) {
+      if (!durable || durable.saveWitness || durable.switchWitness
+          || !observedStateRevisions.has(durable)) return failure("starling-save-unsettled");
       const source = await ensureStarlingAccepted(durable, authority);
       if (!source || !sameHead(source.head, durable.acceptedHead)) {
         return failure("starling-reentry-required");
@@ -1395,8 +1427,9 @@ into a user-facing failure.
         preservationProjection: preparation.preservationProjection, targetFingerprint,
         descriptor: null, phase: "captured", casMayHaveRun: false,
         deleteContinuity: continuity, deleteRetention: null });
-      let local = authorityPlainState(authority, null, source.head, null, witness);
-      if (!local || !await persistDurableState(local)) {
+      let local = authorityPlainState(authority, null, source.head, null, witness,
+        durable.acceptedDeleteReceipt);
+      if (!local || !await persistFromObservedState(durable, local)) {
         return failure("starling-save-local-confirmation-unsettled");
       }
       const prepared = await prepareAuthoritativeDescriptor(witness, local, authority);
@@ -1541,6 +1574,15 @@ into a user-facing failure.
           || current.owner.record.remote?.confirmedRevision !== authority.rollbackRevision
           || current.owner.record.remote?.pending !== null || current.owner.record.remote?.conflict !== null
           || current.owner.record.content?.context?.revision !== authority.rollbackRevision) return false;
+      const prior = await readDurableStateSnapshot();
+      if (!prior) return false;
+      // Opening a remote snapshot is not settlement of local protected work.
+      // In particular, do not erase an unresolved or possibly-sent Save.
+      if (prior.plain?.saveWitness || prior.plain?.switchWitness || prior.plain?.migration) return false;
+      const historicalReceipt = prior.plain?.acceptedDeleteReceipt || null;
+      if (historicalReceipt && (prior.plain.authority?.authorityRevision !== authority.authorityRevision
+          || prior.plain.authority?.rollbackRevision !== authority.rollbackRevision
+          || !sameHead(prior.plain.authority?.adoptionHead, authority.adoptionHead))) return false;
       const opened = await freshOpen();
       const materialize = global.PocketStarlingMaterializeShadow;
       const logical = global.PocketStarlingObjectSealShadow;
@@ -1553,8 +1595,18 @@ into a user-facing failure.
           ? logical.canonical(materialized.document) : null;
         if (!canonical || canonical.ok !== true || typeof canonical.bytes !== "string") return false;
       } catch (_error) { return false; }
-      const next = authorityPlainState(authority, null, opened.head, null, null);
-      if (!next || !await persistDurableState(next)) return false;
+      const priorHead = prior.plain?.acceptedHead;
+      if (priorHead && (opened.head.revision < priorHead.revision
+          || (opened.head.revision === priorHead.revision && !sameHead(opened.head, priorHead)))) return false;
+      const latestAuthority = await readSharedAuthority();
+      if (!starlingSteady(latestAuthority)
+          || latestAuthority.authorityRevision !== authority.authorityRevision
+          || latestAuthority.rollbackRevision !== authority.rollbackRevision
+          || !sameHead(latestAuthority.adoptionHead, authority.adoptionHead)
+          || !base.isSyncedOwnerSaveSessionCurrent(current.session)) return false;
+      const next = authorityPlainState(authority, null, opened.head, null, null, historicalReceipt);
+      if (!next || !await persistDurableState(next, prior.revision)
+          || !base.isSyncedOwnerSaveSessionCurrent(current.session)) return false;
       accepted = { token: current.session.token, generation: current.session.generation,
         sourceRevision: authority.rollbackRevision, head: opened.head, session: opened.session };
       return true;

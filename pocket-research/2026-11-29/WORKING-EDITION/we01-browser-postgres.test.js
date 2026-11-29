@@ -202,6 +202,20 @@ function byIdentity(rows) {
   return rows.slice().sort((a, b) => a.id.localeCompare(b.id));
 }
 
+// Inspect only the protected record revision and a fingerprint of its encrypted
+// envelope, never the decrypted pending content or wrapping key.
+async function protectedCustodyFingerprint(page, pocket) {
+  return page.evaluate(async (id) => {
+    await PocketStarlingOwnerState.open();
+    const record = await PocketStarlingOwnerState.read(id);
+    if (!record) return null;
+    const bytes = new TextEncoder().encode(JSON.stringify(record));
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    return { revision: record.revision,
+      fingerprint: Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("") };
+  }, pocket);
+}
+
 async function saveAndObserve(client, sql, pocket, beforeHead) {
   const start = client.responses.length;
   const saved = await client.page.evaluate(async () => {
@@ -339,4 +353,63 @@ test("WE01 diagnostic: actual connected root capture, cancel, child connection, 
   assert.equal(finalOpen.ok, true, `Writer reopen: ${finalOpen.reason}`);
   assert.deepEqual(byIdentity(await contents(a.page)), byIdentity(edited));
   assert.deepEqual(await sqlState(sql, activated.pocket), h4);
+
+  // Genuine native CAS with lost browser acknowledgement, followed by a
+  // failed reconciliation read. This exercises the existing legacy Starling
+  // Save path, not WE01's future distinct lawful receipt/authority contract.
+  const settledCustody = await protectedCustodyFingerprint(a.page, activated.pocket);
+  assert.ok(settledCustody);
+  await a.page.evaluate((id) => { state.selectedId = id; renameSelected(); }, root);
+  await typeAndCommit(a.page, root, "Phone electrician.");
+  const casUrl = origin + SERVICE_ROOT + ROUTES.compareAndSetShadowHead;
+  const readUrl = origin + SERVICE_ROOT + ROUTES.readShadowHead;
+  let sent = null, attempts = 0, serverStatus = null;
+  const loseAck = async route => {
+    attempts += 1;
+    if (attempts !== 1) { await route.abort(); return; }
+    const request = route.request().postDataJSON();
+    sent = { pocket: request.syncedPocketId, expectedHead: request.expectedHead,
+      candidate: request.candidateSealStorageRef };
+    const response = await route.fetch({ maxRedirects: 0 });
+    try { serverStatus = response.status(); }
+    finally { await response.dispose(); await route.abort(); }
+  };
+  const failConfirmation = route => sent === null ? route.continue() : route.abort();
+  await a.page.route(casUrl, loseAck);
+  await a.page.route(readUrl, failConfirmation);
+  let unknown;
+  try {
+    unknown = await a.page.evaluate(async () => {
+      const result = await exportTree({ returnDetails: true, downloadFallback: false });
+      return { ok: result.ok, dirty: hasPocketUnsavedChanges() };
+    });
+  } finally {
+    await a.page.unroute(casUrl, loseAck);
+    await a.page.unroute(readUrl, failConfirmation);
+  }
+  assert.equal(attempts, 1, "Do not issue another CAS in this uncertain Save");
+  assert.equal(serverStatus, 200, "Require actual native acceptance before dropping ACK");
+  assert.equal(sent.pocket, activated.pocket);
+  assert.equal(sent.expectedHead.revision, h4.revision);
+  assert.equal(sent.expectedHead.sealRef, h4.seal);
+  assert.deepEqual(unknown, { ok: false, dirty: true });
+  const h5 = await sqlState(sql, activated.pocket);
+  assert.deepEqual(h5, { revision: h4.revision + 1, seal: sent.candidate, rollback: h4.rollback });
+  const pendingCustody = await protectedCustodyFingerprint(a.page, activated.pocket);
+  assert.ok(pendingCustody && pendingCustody.revision > settledCustody.revision);
+  assert.notEqual(pendingCustody.fingerprint, settledCustody.fingerprint);
+
+  // Same browser storage, new page lifetime. Require a current service
+  // authority read so an earlier authentication failure cannot satisfy this
+  // witness merely by refusing Open. Re-entry must preserve exact custody
+  // and not replay a mutation. Actual lawful recovery remains outstanding.
+  const reopenStart = a.responses.length;
+  await a.page.reload();
+  const refused = await a.page.evaluate(() => PocketSyncActiveIntegration.openExisting());
+  assert.equal(refused.ok, false, "Unsettled custody cannot be silently replaced by Open");
+  assert.ok(successful(a.responses.slice(reopenStart), ROUTES.readPersistenceAuthority));
+  assert.equal(a.responses.slice(reopenStart).filter(({ route }) =>
+    [ROUTES.compareAndSetShadowHead, ROUTES.conditionalUpload].includes(route)).length, 0);
+  assert.deepEqual(await protectedCustodyFingerprint(a.page, activated.pocket), pendingCustody);
+  assert.deepEqual(await sqlState(sql, activated.pocket), h5);
 });
