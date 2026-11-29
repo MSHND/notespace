@@ -778,19 +778,54 @@ async function we01Door(page, action, selector, nextSelector) {
   if (await choice.isVisible()) await choice.click();
   await next.waitFor({state:"visible"});
 }
-async function we01VisibleCreate(page) {
+const WE01_SETUP_REASONS = new Set(["ownerless-account-ready","ownerless-activated","ownerless-attempt-exists","ownerless-first-create-unavailable","ownerless-foundation-unavailable","ownerless-target-stale","ownerless-local-staging-failed","ownerless-first-use-failed","ownerless-account-ready-failed","ownerless-account-binding-attention","ownerless-activation-state-invalid","first-create-authentication-failed","ownerless-content-committed","ownerless-device-envelope-committed","ownerless-prf-envelope-committed","ownerless-prf-envelope-skipped","ownerless-recovery-initialised","ownerless-recovery-copy-pending","ownerless-ready-for-adoption"]);
+const WE01_SETUP_STAGES = new Set(["account-ready","content-committed","device-envelope-committed","prf-envelope-committed","prf-envelope-skipped","recovery-initialised","recovery-copy-pending","ready-for-adoption","adopted"]);
+const WE01_SETUP_RESULTS = new Set(["idle","pending","ok","denied","blocked"]);
+const WE01_SETUP_MODES = new Set(["ownerless-create","ownerless-continue","ownerless-attention"]);
+const WE01_FIXTURE_STATES = new Set(["idle","pending","credential","prf","NotAllowedError","SecurityError","InvalidStateError","AbortError"]);
+function setupLabel(set,value){return set.has(value)?value:"other";}
+async function observeSetup(page){
+  const raw=await page.evaluate(()=>{
+    const overlay=document.querySelector(".vaultDialogOverlay:has(#syncSetupTitle)");
+    const primary=overlay?.querySelector(".vaultDialogPrimary");
+    return {mode:primary?.dataset.mode,result:overlay?.dataset.we01SetupResult,
+      reason:overlay?.dataset.we01SetupReason,stage:overlay?.dataset.we01SetupStage,
+      fixture:window.__we01SetupFixtureState?.(),dialog:!!overlay&&!overlay.hidden,
+      busy:!!primary?.disabled,focused:document.hasFocus()};
+  });
+  const v={mode:setupLabel(WE01_SETUP_MODES,raw.mode),result:setupLabel(WE01_SETUP_RESULTS,raw.result),
+    reason:setupLabel(WE01_SETUP_REASONS,raw.reason),stage:setupLabel(WE01_SETUP_STAGES,raw.stage),
+    fixture:setupLabel(WE01_FIXTURE_STATES,raw.fixture),dialog:raw.dialog===true,busy:raw.busy===true,focused:raw.focused===true};
+  console.log("WE01_SETUP mode="+v.mode+" result="+v.result+" reason="+v.reason+" stage="+v.stage
+    +" fixture="+v.fixture+" dialog="+v.dialog+" busy="+v.busy+" focused="+v.focused);
+  return v;
+}
+async function we01VisibleCreate(client) {
+  const {page,responses}=client;
+  const start=responses.length;
   await page.evaluate(async()=>{
     const directory=await navigator.storage.getDirectory();
     window.showSaveFilePicker=()=>directory.getFileHandle("we01-fictional-recovery.json",{create:true});
     const original=navigator.credentials.create;
-    let prf=null;
+    let prf=null,fixture="idle";
     navigator.credentials.create=async function(options){
-      const credential=await original.call(this,options);
-      const output=credential?.getClientExtensionResults().prf?.results?.first;
-      if(output)prf={id:credential.id,salt:Array.from(new Uint8Array(options.publicKey.extensions.prf.eval.first)),output:Array.from(new Uint8Array(output))};
-      return credential;
+      fixture="pending";
+      try {
+        const credential=await original.call(this,options);
+        fixture="credential";
+        const output=credential?.getClientExtensionResults().prf?.results?.first;
+        if(output){
+          prf={id:credential.id,salt:Array.from(new Uint8Array(options.publicKey.extensions.prf.eval.first)),output:Array.from(new Uint8Array(output))};
+          fixture="prf";
+        }
+        return credential;
+      } catch(error) {
+        fixture=["NotAllowedError","SecurityError","InvalidStateError","AbortError"].includes(error?.name)?error.name:"other";
+        throw error;
+      }
     };
-    window.__we01TakePrf=()=>{navigator.credentials.create=original;delete window.__we01TakePrf;return prf;};
+    window.__we01SetupFixtureState=()=>fixture;
+    window.__we01TakePrf=()=>{navigator.credentials.create=original;delete window.__we01SetupFixtureState;delete window.__we01TakePrf;return prf;};
   });
   try{
     await we01Door(page,"New","#cmdNewSyncedPocket",".vaultDialogCreateAccount");
@@ -799,21 +834,37 @@ async function we01VisibleCreate(page) {
     console.log("WE01_WRITING_ENTRY create-selected");
     const next=dialog.getByRole("button",{name:"Continue setup",exact:true});
     const paper=page.getByRole("button",{name:"Write a thought",exact:true});
+    const visited=new Set();
     for(let step=0;step<10;step++){
-      await next.or(paper).first().waitFor({state:"visible"});
-      if(await paper.isVisible()) break;
+      // Observe the settled stage rather than an old visible button.
+      await page.waitForFunction(()=>{
+        const overlay=document.querySelector(".vaultDialogOverlay:has(#syncSetupTitle)");
+        return ["ok","denied","blocked"].includes(overlay?.dataset.we01SetupResult)
+          && !overlay?.querySelector(".vaultDialogPrimary")?.disabled;
+      },null,{timeout:45000});
+      const observed=await observeSetup(page);
+      assert.equal(observed.result,"ok","Visible setup must succeed without automatic retry");
+      assert.ok(WE01_SETUP_STAGES.has(observed.stage)&&!visited.has(observed.stage),"Setup must advance");
+      visited.add(observed.stage);
+      if(observed.stage==="adopted") break;
+      assert.equal(observed.mode,"ownerless-continue");
+      await next.waitFor({state:"visible"});
       await next.click();
-      // Busy is disabled during the actual stage; wait for the next stage or paper.
-      await page.waitForFunction(()=> {
-        const button=[...document.querySelectorAll(".vaultDialogPrimary")].find(b=>b.textContent==="Continue setup");
-        return !button || !button.disabled || document.querySelector(".we01BlankPaper");
-      });
     }
     await paper.waitFor({state:"visible"});
     await page.locator(".vaultDialogOverlay:has(#syncSetupTitle)").waitFor({state:"hidden"});
     console.log("WE01_WRITING_ENTRY blank-ready");
     return await page.evaluate(()=>window.__we01TakePrf());
   }finally{
+    await observeSetup(page).catch(()=>{});
+    // Bounded status only; no URLs, response bodies or identifiers.
+    const labels=new Map([[ROUTES.beginRegistration,"registration-begin"],[ROUTES.finishRegistration,"registration-finish"],
+      [ROUTES.readSyncedPocket,"account-binding"],[ROUTES.conditionalUpload,"content-upload"],
+      [ROUTES.addEnvelope,"envelope-add"],[ROUTES.initialiseRecovery,"recovery-init"]]);
+    for(const entry of responses.slice(start).filter(x=>labels.has(x.route)).slice(0,18)){
+      const code=entry.response.status();
+      if(Number.isInteger(code)&&code>=100&&code<=599)console.log("WE01_SETUP_HTTP route="+labels.get(entry.route)+" status="+code);
+    }
     await page.evaluate(()=>window.__we01TakePrf?.()).catch(()=>{});
   }
 }
@@ -899,7 +950,7 @@ test("WE01 writing-first: visible capture, Filter, Save and fresh browser contin
   server.on("request",createProductionIntegrationHandler({application,browserRoot:ROOT,serviceRoot:SERVICE_ROOT}));
   browser=await chromium.launch({executablePath:process.env.CHROME_BIN,headless:true,args:["--disable-dev-shm-usage"]});
   const a=await openBrowser(browser,origin,false,true);
-  prf=await we01VisibleCreate(a.page);
+  prf=await we01VisibleCreate(a);
   assert.equal(prf?.output.length,32);
   const initialRows=(await sql.query("SELECT record_key, record FROM public.pocket_sync_records WHERE collection='pockets'")).rows;
   assert.equal(initialRows.length,1);

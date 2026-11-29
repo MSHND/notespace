@@ -114,7 +114,7 @@ jobs:
 
 
   we01-fictional:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/development/working-edition' && github.event.head_commit.message == 'WE01-FICTIONAL-RUN-6'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/development/working-edition' && github.event.head_commit.message == 'WE01-FICTIONAL-RUN-7'
     name: WE01 fictional / ${{ matrix.witness }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -167,7 +167,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$WE01_SHA"
-          test "$(git log -1 --format=%B)" = "WE01-FICTIONAL-RUN-6"
+          test "$(git log -1 --format=%B)" = "WE01-FICTIONAL-RUN-7"
           test "$(git rev-parse --is-shallow-repository)" = false
           test -z "$(git status --porcelain)"
           case "$(node --version)" in v24.*) ;; *) exit 1 ;; esac
@@ -262,6 +262,8 @@ jobs:
           grep -E '^# WE01_DIAG (counter drift=(yes|no)|(legacy-open|restricted-save) reason=(starling-save-unsettled|starling-save-preparation-invalid|starling-save-local-confirmation-unsettled|starling-reentry-required|starling-cutover-adoption-ineligible|starling-cutover-bootstrap-failed|starling-cutover-preparation-invalid|starling-cutover-authority-unavailable|additional-device-open-failed|owner-adoption-failed|account-fresh-passkey-required|additional-device-target-stale|additional-device-target-dirty|service-session-invalid|service-session-expired|service-webauthn-failed|service-authorisation-failed|service-request-invalid|service-storage-failed|service-state-invalid|other) stage=(pre-authority|authority-read|reentry-validated|payload-prepared|captured|prepared|objects-present|cas-ambiguous|conflict|remote-proved|accepted|other)|http route=(beginAuthentication|finishAuthentication|readShadowHead|compareAndSetShadowHead|putOpaqueObject|objectPresence|getOpaqueObject|readPersistenceAuthority|commitStarlingAuthorityAdoption|other) status=[45][0-9]{2} reason=(starling-save-unsettled|starling-save-preparation-invalid|starling-save-local-confirmation-unsettled|starling-reentry-required|starling-cutover-adoption-ineligible|starling-cutover-bootstrap-failed|starling-cutover-preparation-invalid|starling-cutover-authority-unavailable|additional-device-open-failed|owner-adoption-failed|account-fresh-passkey-required|additional-device-target-stale|additional-device-target-dirty|service-session-invalid|service-session-expired|service-webauthn-failed|service-authorisation-failed|service-request-invalid|service-storage-failed|service-state-invalid|other))$' "$tap" | head -30 || true
           grep -E '^# WE01_DIAG (restricted-preparation gate=(source-unavailable|editor-unavailable|working-set-rejected|base-input-invalid|base-preservation-invalid|base-not-empty|base-lineage-invalid|operation-not-admitted|compose-operation-rejected|change-node-unproved|change-effects-invalid|change-canonical-invalid|change-digest-unavailable|change-metadata-invalid|projection-rejected|candidate-materialization|candidate-authority-invalid|canon-binding-invalid|canon-content-mismatch|ordinary-equivalence-mismatch|semantic-fingerprint-mismatch|descriptor-invalid|descriptor-head-mismatch|canon-invalid|fingerprint-invalid|fingerprint-mismatch|change-binding-invalid|digest-unavailable|prepare-threw|prepared-custody-invalid|other)|legacy-native-cas status=([1-5][0-9]{2}|none) reason=(service-origin-rejected|service-request-context-invalid|service-session-invalid|service-session-expired|service-authorisation-failed|service-persistence-authority-transition-active|service-request-invalid|service-storage-failed|service-state-invalid|service-operation-reuse|other))$' "$tap" | head -2 || true
           grep -E '^# WE01_WRITING_ENTRY (query-denied|status=([1-5][0-9]{2}|none)|closed-preview-ready|create-selected|blank-ready)$' "$tap" | head -20 || true
+          grep -E '^# WE01_SETUP mode=(ownerless-create|ownerless-continue|ownerless-attention|other) result=(idle|pending|ok|denied|blocked|other) reason=(ownerless-account-ready|ownerless-activated|ownerless-attempt-exists|ownerless-first-create-unavailable|ownerless-foundation-unavailable|ownerless-target-stale|ownerless-local-staging-failed|ownerless-first-use-failed|ownerless-account-ready-failed|ownerless-account-binding-attention|ownerless-activation-state-invalid|first-create-authentication-failed|ownerless-content-committed|ownerless-device-envelope-committed|ownerless-prf-envelope-committed|ownerless-prf-envelope-skipped|ownerless-recovery-initialised|ownerless-recovery-copy-pending|ownerless-ready-for-adoption|other) stage=(account-ready|content-committed|device-envelope-committed|prf-envelope-committed|prf-envelope-skipped|recovery-initialised|recovery-copy-pending|ready-for-adoption|adopted|other) fixture=(idle|pending|credential|prf|NotAllowedError|SecurityError|InvalidStateError|AbortError|other) dialog=(true|false) busy=(true|false) focused=(true|false)$' "$tap" | head -12 || true
+          grep -E '^# WE01_SETUP_HTTP route=(registration-begin|registration-finish|account-binding|content-upload|envelope-add|recovery-init) status=[1-5][0-9]{2}$' "$tap" | head -18 || true
           printf 'WE01_WITNESS=%s exit=%s\n' "$WE01_WITNESS" "$status"
           test "$status" = 0
           test "$(grep -Ec "^ok [0-9]+ - $label.*$" "$tap")" = 1

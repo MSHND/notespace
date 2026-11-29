@@ -407,8 +407,21 @@
     function validOwnerlessIdentifier(value) {
       return typeof value === "string" && value.trim().length > 0;
     }
+    // Fixed categories only; never expose account identifiers or raw errors.
+    const setupReasons = new Set(["ownerless-account-ready","ownerless-activated","ownerless-attempt-exists","ownerless-first-create-unavailable","ownerless-foundation-unavailable","ownerless-target-stale","ownerless-local-staging-failed","ownerless-first-use-failed","ownerless-account-ready-failed","ownerless-account-binding-attention","ownerless-activation-state-invalid","first-create-authentication-failed","ownerless-content-committed","ownerless-device-envelope-committed","ownerless-prf-envelope-committed","ownerless-prf-envelope-skipped","ownerless-recovery-initialised","ownerless-recovery-copy-pending","ownerless-ready-for-adoption"]);
+    function noteSetup(result) {
+      if (!fictionalPreview) return;
+      overlay.dataset.we01SetupResult = result?.ok === true ? "ok" : "denied";
+      overlay.dataset.we01SetupReason = setupReasons.has(result?.reason) ? result.reason : "other";
+      overlay.dataset.we01SetupStage = OWNERLESS_CONTINUE_STAGES.includes(result?.stage) || result?.stage === "adopted" ? result.stage : "other";
+    }
     function setOwnerlessBusy(value) {
       busy = value === true;
+      if (busy && fictionalPreview) {
+        overlay.dataset.we01SetupResult = "pending";
+        overlay.dataset.we01SetupReason = "other";
+        overlay.dataset.we01SetupStage = "other";
+      }
       primary.disabled = busy;
       createAccount.disabled = busy;
       recovery.disabled = busy;
@@ -417,15 +430,33 @@
       restart.disabled = busy;
       if (busy) focusDialogFallback();
     }
+    function transitionOwnerless(mode) {
+      if (show(mode)) return true;
+      // Another protected dialog owns interaction. Never leave the previous
+      // Create/Continue action active. Durable runtime custody is unchanged.
+      ownerlessActivationId = null;
+      overlay.hidden = true;
+      if (fictionalPreview) overlay.dataset.we01SetupResult = "blocked";
+      return false;
+    }
+    function setupFailureCopy(result) {
+      switch (result?.reason) {
+        case "ownerless-target-stale": return "The current Pocket changed before setup could continue.";
+        case "ownerless-account-ready-failed":
+        case "first-create-authentication-failed": return "Pocket could not confirm account setup. The writing surface has not opened.";
+        case "ownerless-account-binding-attention": return "Pocket could not confirm that this account is available for a new Pocket.";
+        case "ownerless-foundation-unavailable":
+        case "ownerless-first-create-unavailable": return "Pocket could not access setup. Close this window before trying again.";
+        default: return "Synced Pocket setup needs attention before it can continue.";
+      }
+    }
     function ownerlessAttention(copy) {
       ownerlessActivationId = null;
-      show("ownerless-attention");
-      status.textContent = copy || "Synced Pocket setup needs attention before it can continue.";
+      if (transitionOwnerless("ownerless-attention")) status.textContent = copy || "Synced Pocket setup needs attention before it can continue.";
     }
     function ownerlessContinue(activationId, copy = "") {
       ownerlessActivationId = activationId;
-      show("ownerless-continue");
-      status.textContent = copy;
+      if (transitionOwnerless("ownerless-continue")) status.textContent = copy;
     }
     function handleOwnerlessStartResult(result) {
       if (result?.ok === true
@@ -455,7 +486,7 @@
         ownerlessContinue(result.activationId);
         return;
       }
-      ownerlessAttention("Synced Pocket setup needs attention before it can continue.");
+      ownerlessAttention(setupFailureCopy(result));
     }
     function handleOwnerlessContinueResult(result, activationId) {
       const sameActivation = validOwnerlessIdentifier(result?.activationId)
@@ -483,7 +514,7 @@
         ownerlessContinue(activationId);
         return;
       }
-      ownerlessAttention("Synced Pocket setup needs attention before it can continue.");
+      ownerlessAttention(setupFailureCopy(result));
     }
     async function runOwnerlessStart(accountPath) {
       if (busy || discovering || !ownerlessCapable || !["existing-unbound", "new-account"].includes(accountPath)) return;
@@ -504,6 +535,7 @@
       } catch (_error) {
         result = { ok: false, reason: "ownerless-first-create-unavailable" };
       }
+      noteSetup(result);
       setOwnerlessBusy(false);
       handleOwnerlessStartResult(result);
       refresh();
@@ -519,6 +551,7 @@
       } catch (_error) {
         result = { ok: false, reason: "ownerless-first-create-unavailable" };
       }
+      noteSetup(result);
       setOwnerlessBusy(false);
       handleOwnerlessContinueResult(result, activationId);
       refresh();
@@ -675,6 +708,11 @@
     function beginCreateNew() {
       if (busy || discovering || !overlay.hidden || !eligibleCreate(owner())) return false;
       ownerlessActivationId = null;
+      if (fictionalPreview) {
+        overlay.dataset.we01SetupResult = "idle";
+        overlay.dataset.we01SetupReason = "other";
+        overlay.dataset.we01SetupStage = "other";
+      }
       return show("ownerless-create");
     }
     beginCreateNewInstalled = beginCreateNew;
