@@ -1,5 +1,9 @@
 "use strict";
 
+const { settleHeadOperationInTransaction } = require("./pocket-sync-object-head-postgres-store.js");
+const HEAD_OPERATION_KIND = "pocket.sync.starling-head-operation";
+const legacyOperationOnly = " AND (record->>'kind') IS DISTINCT FROM 'pocket.sync.starling-head-operation'";
+
 const COLLECTIONS = Object.freeze([
   "accounts",
   "credentials",
@@ -186,6 +190,28 @@ function createPostgresStore(options) {
     let completed = false;
     let primaryError = null;
     const operations = new Set();
+    let headSettlementStarted = false;
+    let headSettlementFailed = false;
+    let genericOperationWriteStarted = false;
+
+    function guardGenericOperationWrite(collection) {
+      const safeCollection = validateCollection(collection);
+      if (safeCollection === "operations") {
+        // Synchronous admission before starting any SQL. This works in both
+        // call orders, including unawaited/observed-and-caught calls.
+        genericOperationWriteStarted = true;
+        if (headSettlementStarted) {
+          headSettlementFailed = true;
+          throw storeError("store-transaction-invalid");
+        }
+      }
+      return safeCollection;
+    }
+
+    function rejectReservedOperationKind(collection, value) {
+      if (collection === "operations" && value.record.kind === HEAD_OPERATION_KIND)
+        throw storeError("store-record-invalid");
+    }
 
     function assertActive() {
       if (completed) throw storeError("store-transaction-expired");
@@ -260,8 +286,10 @@ function createPostgresStore(options) {
         return start(() => {
           assertActive();
           if (mode !== "readwrite") throw storeError("store-readonly-write");
+          const safeCollection = guardGenericOperationWrite(collection);
           const value = serialiseRecord(record);
-          return query(SQL.insert, [validateCollection(collection), validateKey(key), value.record.storeVersion, value.json]).then((result) => {
+          rejectReservedOperationKind(safeCollection, value);
+          return query(SQL.insert, [safeCollection, validateKey(key), value.record.storeVersion, value.json]).then((result) => {
           if (result.rowCount !== 1) throw storeError("store-storage-failed");
           });
         });
@@ -270,9 +298,13 @@ function createPostgresStore(options) {
         return start(() => {
           assertActive();
           if (mode !== "readwrite") throw storeError("store-readonly-write");
+          const safeCollection = guardGenericOperationWrite(collection);
           const value = serialiseRecord(record);
-          return query(SQL.replace, [
-          validateCollection(collection), validateKey(key), validateStoreVersion(expectedStoreVersion), value.record.storeVersion, value.json,
+          rejectReservedOperationKind(safeCollection, value);
+          // Predicate is part of the native UPDATE, not a racy prior read.
+          const statement = safeCollection === "operations" ? SQL.replace + legacyOperationOnly : SQL.replace;
+          return query(statement, [
+          safeCollection, validateKey(key), validateStoreVersion(expectedStoreVersion), value.record.storeVersion, value.json,
           ]).then((result) => {
           if (result.rowCount === 0) throw storeError("store-version-conflict");
           if (result.rowCount !== 1) throw storeError("store-storage-failed");
@@ -283,8 +315,10 @@ function createPostgresStore(options) {
         return start(() => {
           assertActive();
           if (mode !== "readwrite") throw storeError("store-readonly-write");
-          return query(SQL.remove, [
-          validateCollection(collection), validateKey(key), validateStoreVersion(expectedStoreVersion),
+          const safeCollection = guardGenericOperationWrite(collection);
+          const statement = safeCollection === "operations" ? SQL.remove + legacyOperationOnly : SQL.remove;
+          return query(statement, [
+          safeCollection, validateKey(key), validateStoreVersion(expectedStoreVersion),
           ]).then((result) => {
           if (result.rowCount === 0) throw storeError("store-version-conflict");
           if (result.rowCount !== 1) throw storeError("store-storage-failed");
@@ -292,6 +326,43 @@ function createPostgresStore(options) {
         });
       },
     };
+    // Non-enumerable internal capabilities preserve the service's exact
+    // existing four-method transaction shape. Not an authority issuer.
+    Object.defineProperty(transaction, "getForUpdate", {
+      value(collection, key) {
+        return start(() => {
+          assertActive();
+          if (mode !== "readwrite") throw storeError("store-readonly-write");
+          return query(SQL.get + " FOR UPDATE", [validateCollection(collection), validateKey(key)])
+            .then((result) => {
+              if (result.rowCount === 0 && result.rows.length === 0) return null;
+              if (result.rowCount !== 1 || result.rows.length !== 1) throw storeError("store-state-invalid");
+              return readStoredRecord(result.rows[0]);
+            });
+        });
+      },
+    });
+    Object.defineProperty(transaction, "settleHeadOperation", {
+      value(input) {
+        return start(async () => {
+          assertActive();
+          if (mode !== "readwrite") throw storeError("store-readonly-write");
+          if (headSettlementStarted || genericOperationWriteStarted) {
+            headSettlementFailed = true;
+            throw storeError("store-transaction-invalid");
+          }
+          headSettlementStarted = true;
+          try {
+            return await settleHeadOperationInTransaction(query, input);
+          } catch (error) {
+            // Even if the outer callback observes and swallows the failure,
+            // a partially completed Head/receipt sequence must roll back.
+            headSettlementFailed = true;
+            throw error;
+          }
+        });
+      },
+    });
     Object.defineProperty(transaction, "selectExpiredCandidates", {
       value(collections, cutoff, limit) {
         return start(() => {
@@ -323,7 +394,10 @@ function createPostgresStore(options) {
       const result = await callback(transaction);
       completed = true;
       await settleOperations();
-      await query(SQL.commit);
+      if (headSettlementFailed) throw storeError("store-transaction-invalid");
+      const commitResult = await query(SQL.commit);
+      if (headSettlementStarted && commitResult.command !== "COMMIT")
+        throw storeError("store-transaction-invalid");
       committed = true;
       return result;
     } catch (error) {

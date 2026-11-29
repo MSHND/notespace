@@ -219,6 +219,115 @@ function sameHead(left, right) {
   return left.revision === right.revision && left.sealRef === right.sealRef;
 }
 
+// Internal storage primitive. query belongs to the caller's existing read-write
+// PostgreSQL transaction. Never expose the result as a receipt or VIEW without
+// independently established current authority, including at actual admission.
+async function settleHeadOperationInTransaction(query, input) {
+  const fields = ["accountId", "syncedPocketId", "operationId", "expectedHead",
+    "candidateSealStorageRef", "expectedAuthorityRevision", "changeDigest"];
+  if (!exact(input, fields)) throw storeError("object-head-store-operation-invalid");
+  function identifier(value) {
+    const valid = validateSyncedPocketId(value);
+    if (Buffer.from(valid, "utf8").toString("utf8") !== valid)
+      throw storeError("object-head-store-operation-invalid");
+    return valid;
+  }
+  const account = identifier(input.accountId);
+  const pocket = identifier(input.syncedPocketId);
+  const operation = identifier(input.operationId);
+  const expected = validateHead(input.expectedHead);
+  const candidateRef = validateStorageRef(input.candidateSealStorageRef);
+  const authorityRevision = input.expectedAuthorityRevision;
+  const changeDigest = input.changeDigest;
+  if (!Number.isSafeInteger(authorityRevision) || authorityRevision < 1 ||
+      typeof changeDigest !== "string" || !/^[a-f0-9]{64}$/.test(changeDigest))
+    throw storeError("object-head-store-operation-invalid");
+  const key = [account, pocket, operation]
+    .map((value) => Buffer.from(value, "utf8").toString("base64url")).join(".");
+  const digest = createHash("sha256").update(JSON.stringify([
+    "pocket.sync.starling-head-operation.v1", account, pocket, operation,
+    expected.schema, expected.revision, expected.sealRef, candidateRef,
+    authorityRevision, changeDigest
+  ]), "utf8").digest("hex");
+  const kind = "pocket.sync.starling-head-operation";
+  const recordFields = ["kind", "schemaVersion", "storeVersion", "accountId",
+    "syncedPocketId", "operationId", "requestDigest", "result"];
+
+  // Serialise against the existing native Head CAS row, including other writers.
+  // Missing Head is not initialised by a settlement attempt.
+  const locked = await query(
+    `SELECT revision, seal_storage_ref FROM ${HEAD_TABLE} WHERE synced_pocket_id = $1 FOR UPDATE`,
+    [pocket]);
+  if (locked.rowCount === 0 && locked.rows.length === 0)
+    throw storeError("object-head-store-state-invalid");
+  if (locked.rowCount !== 1 || locked.rows.length !== 1)
+    throw storeError("object-head-store-state-invalid");
+  const current = storedHead(locked.rows[0]);
+  const prior = await query(
+    "SELECT store_version, record FROM public.pocket_sync_records WHERE collection = 'operations' AND record_key = $1",
+    [key]);
+  if (prior.rowCount === 1 && prior.rows.length === 1) {
+    const row = prior.rows[0], saved = row.record;
+    if (!exact(row, ["store_version", "record"]) ||
+        !exact(saved, recordFields) || saved.kind !== kind ||
+        saved.accountId !== account || saved.syncedPocketId !== pocket ||
+        saved.operationId !== operation || saved.requestDigest !== digest)
+      throw storeError("object-head-store-operation-reuse");
+    if (!["1", 1].includes(row.store_version) || saved.schemaVersion !== 1 || saved.storeVersion !== 1)
+      throw storeError("object-head-store-state-invalid");
+    const result = saved.result;
+    if (exact(result, ["status", "head"]) && result.status === "committed") {
+      const accepted = validateHead(result.head);
+      if (accepted.revision !== expected.revision + 1 ||
+          accepted.sealRef !== candidateRef ||
+          current.revision < accepted.revision ||
+          (current.revision === accepted.revision && current.sealRef !== accepted.sealRef))
+        throw storeError("object-head-store-state-invalid");
+      return Object.freeze({ replayed: true, result: Object.freeze({ status: "committed", head: accepted }) });
+    }
+    if (exact(result, ["status", "reason"]) && result.status === "conflict" &&
+        ["head-conflict", "head-revision-exhausted", "candidate-object-missing"].includes(result.reason))
+      return Object.freeze({ replayed: true, result: Object.freeze({ ...result }) });
+    throw storeError("object-head-store-state-invalid");
+  }
+  if (prior.rowCount !== 0 || prior.rows.length !== 0)
+    throw storeError("object-head-store-state-invalid");
+
+  let result;
+  if (!sameHead(current, expected)) {
+    result = { status: "conflict", reason: "head-conflict" };
+  } else if (current.revision === MAX_SAFE_REVISION) {
+    result = { status: "conflict", reason: "head-revision-exhausted" };
+  } else {
+    const candidate = await query(SQL.objectGet, [pocket, candidateRef]);
+    if (candidate.rowCount === 0 && candidate.rows.length === 0) {
+      result = { status: "conflict", reason: "candidate-object-missing" };
+    } else {
+      if (candidate.rowCount !== 1 || candidate.rows.length !== 1)
+        throw storeError("object-head-store-state-invalid");
+      storedObject(candidate.rows[0], candidateRef);
+      const updated = await query(SQL.headCompareAndSet, [
+        pocket, expected.revision, expected.sealRef, candidateRef, MAX_SAFE_REVISION
+      ]);
+      // We hold the exact Head row lock. Unexpected failure is NOT a settled
+      // conflict; rollback rather than recording a fabricated outcome.
+      if (updated.rowCount !== 1 || updated.rows.length !== 1)
+        throw storeError("object-head-store-state-invalid");
+      const accepted = storedHead(updated.rows[0]);
+      if (accepted.revision !== expected.revision + 1 || accepted.sealRef !== candidateRef)
+        throw storeError("object-head-store-state-invalid");
+      result = { status: "committed", head: accepted };
+    }
+  }
+  const record = { kind, schemaVersion: 1, storeVersion: 1, accountId: account,
+    syncedPocketId: pocket, operationId: operation, requestDigest: digest, result };
+  const inserted = await query(
+    "INSERT INTO public.pocket_sync_records (collection, record_key, store_version, record) VALUES ('operations', $1, 1, $2::jsonb)",
+    [key, JSON.stringify(record)]);
+  if (inserted.rowCount !== 1) throw storeError("object-head-store-storage-failed");
+  return Object.freeze({ replayed: false, result: Object.freeze(result) });
+}
+
 function createObjectHeadPostgresStore(options) {
   const pool = validatePool(options);
 
@@ -391,5 +500,6 @@ module.exports = Object.freeze({
   MAXIMUM_PRESENCE_REFS,
   canonicalEncryptedRecord,
   referenceForRecord,
+  settleHeadOperationInTransaction,
   createObjectHeadPostgresStore,
 });
