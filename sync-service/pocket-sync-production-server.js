@@ -148,7 +148,7 @@ function createProductionRequestHandler(input) {
 function createProductionServer(input) {
   const fields = Object.keys(input || {});
   if (!input || typeof input !== "object" || Array.isArray(input)
-      || fields.some((key) => !["application", "browserRoot", "serviceRoot", "listen", "http", "privateAlpha", "projectDocuments"].includes(key))
+      || fields.some((key) => !["application", "browserRoot", "serviceRoot", "listen", "http", "privateAlpha", "projectDocuments", "hostedFictional"].includes(key))
       || !["application", "browserRoot", "serviceRoot", "listen", "privateAlpha"].every((field) => Object.hasOwn(input, field))
       || !input.application || typeof input.application.handle !== "function"
       || typeof input.application.preflight !== "function" || typeof input.application.close !== "function"
@@ -170,7 +170,18 @@ function createProductionServer(input) {
     privateAlpha: input.privateAlpha,
     ...(input.projectDocuments ? { projectDocuments: input.projectDocuments } : {}),
   });
-  const handler = createProductionSecurityPolicy(requestHandler);
+  const hosted = input.hostedFictional;
+  if (hosted && (input.projectDocuments || !/^pocket-we01-fictional(?:-[a-z0-9]+)?\.onrender\.com$/.test(hosted.host)
+      || input.privateAlpha.trustedOrigin !== "https://" + hosted.host
+      || !/^[a-f0-9]{40}$/.test(hosted.commit) || !Number.isFinite(Date.parse(hosted.expiresAt)))) throw productionError();
+  const handler = createProductionSecurityPolicy(hosted ? async (request,response) => {
+    // Reject alternate host and expired test deployment before any route.
+    if (request.headers.host !== hosted.host || Date.parse(hosted.expiresAt) <= Date.now()) {
+      response.statusCode=404; response.setHeader("Cache-Control","no-store"); response.end(); return;
+    }
+    response.setHeader("X-Pocket-Build",hosted.commit);
+    return requestHandler(request,response);
+  } : requestHandler);
   const server = (input.http || http).createServer(handler);
   if (!server || typeof server.listen !== "function" || typeof server.close !== "function") throw productionError();
   let started = false;
@@ -237,7 +248,7 @@ async function startProductionServer() {
   const config = createProductionServerConfig({ environment: process.env });
   const application = createSyncServerApplication(config.runtime);
   const projectDocuments = createProductionProjectDocuments({
-    enabled: PROJECT_DOCUMENTS_PRODUCTION_ENABLED,
+    enabled: PROJECT_DOCUMENTS_PRODUCTION_ENABLED && !config.hostedFictional,
     environment: process.env,
     postgres: config.runtime.postgres,
     serviceRoot: config.runtime.serviceRoot,
@@ -249,6 +260,7 @@ async function startProductionServer() {
       trustedOrigin: config.runtime.trustedOrigin,
     }),
     ...(projectDocuments ? { projectDocuments } : {}),
+    ...(config.hostedFictional ? {hostedFictional:config.hostedFictional} : {}),
   });
   try {
     await server.listen();

@@ -46,8 +46,8 @@ async function installNativeAckFault(page) {
   }, {casPath: SERVICE_ROOT + ROUTES.compareAndSetShadowHead});
 }
 
-async function openBrowser(browser, origin, nativeAckFault = false, paperPreview = false) {
-  const context = await browser.newContext({ ignoreHTTPSErrors: true });
+async function openBrowser(browser, origin, nativeAckFault = false, paperPreview = false, hosted = null) {
+  const context = await browser.newContext({ ignoreHTTPSErrors: !hosted });
   await context.route("**/*", (route) => new URL(route.request().url()).origin === origin
     ? route.continue() : route.abort());
   const page = await context.newPage();
@@ -68,6 +68,23 @@ async function openBrowser(browser, origin, nativeAckFault = false, paperPreview
       responses.push({ route: url.pathname.slice(SERVICE_ROOT.length), response });
     }
   });
+  if (hosted) {
+    const denied = await context.request.post(origin + SERVICE_ROOT + ROUTES.beginRegistration, {data:{}});
+    try { assert.equal(denied.status(),404); } finally { await denied.dispose(); }
+    const gate=await page.goto(origin+"/pocket-alpha");
+    assert.equal(gate?.status(),200);
+    assert.equal(gate.headers()["x-pocket-build"],hosted.commit);
+    await page.locator("#accessCode").fill(hosted.accessSecret);
+    await page.getByRole("button",{name:"Continue",exact:true}).click();
+    await page.waitForURL(origin+"/");
+    const gateCookies=await context.cookies(origin);
+    const alpha=gateCookies.find(x=>x.name==="__Host-pocket-alpha-access");
+    assert.ok(alpha?.secure&&alpha.httpOnly&&alpha.sameSite==="Strict"&&alpha.path==="/");
+    assert.equal(gateCookies.some(x=>x.name===POLICY.sessionCookieName),false);
+    const cross=await context.request.post(origin+SERVICE_ROOT+ROUTES.beginRegistration,{
+      headers:{origin:"https://not-the-pocket.invalid","sec-fetch-site":"same-origin"},data:{}});
+    try { assert.equal(cross.status(),403); } finally { await cross.dispose(); }
+  }
   if (paperPreview) {
     // Preserve the reviewed static boundary: the former query entry must
     // remain denied. No weakening of the server or its approved asset paths.
@@ -78,6 +95,11 @@ async function openBrowser(browser, origin, nativeAckFault = false, paperPreview
   const response = await page.goto(paperPreview ? origin + "/#we01-fictional" : origin);
   if (paperPreview) console.log("WE01_WRITING_ENTRY status=" + (response?.status() ?? "none"));
   assert.equal(response?.status(), 200);
+  if(hosted) {
+    assert.equal(response.headers()["x-pocket-build"],hosted.commit);
+    assert.match(response.headers()["content-security-policy"],/script-src 'self'/);
+    assert.match(response.headers()["strict-transport-security"]||"",/max-age=/);
+  }
   if (paperPreview) {
     assert.equal(new URL(page.url()).hash, "#we01-fictional");
     assert.equal(await page.evaluate(() => location.search === "" && workingEditionPaperPreview() === true), true);
@@ -916,7 +938,7 @@ async function we01VisibleCreate(client) {
 async function we01VisibleOpen(reader,writer,prf){
   const {credentials}=await writer.cdp.send("WebAuthn.getCredentials",{authenticatorId:writer.authenticatorId});
   assert.equal(credentials.length,1);
-  assert.equal(credentials[0].rpId,"localhost");
+  assert.equal(credentials[0].rpId,new URL(reader.page.url()).hostname);
   await reader.cdp.send("WebAuthn.addCredential",{authenticatorId:reader.authenticatorId,credential:credentials[0]});
   await writer.context.close();
   assert.equal(writer.page.isClosed(),true);
@@ -972,29 +994,59 @@ async function we01Filter(page,query,id){
   assert.equal(await row.getAttribute("data-node-id"),id);
   assert.equal(await row.getByRole("button",{name:"Edit thought",exact:true}).count(),1);
 }
-test("WE01 writing-first: visible capture, Filter, Save and fresh browser continuity",{timeout:240000},async t=>{
-  const db=new URL(process.env.POCKET_SYNC_DATABASE_URL);
-  assert.ok(["localhost","127.0.0.1"].includes(db.hostname)&&db.pathname==="/pocket_we01_research");
-  const sql=new Pool({connectionString:db.href});
-  const server=https.createServer({cert:fs.readFileSync(process.env.POCKET_P382_CERT),key:fs.readFileSync(process.env.POCKET_P382_KEY)});
+test("WE01 writing-first: visible capture, Filter, Save and fresh browser continuity",{timeout:240000},t=>runWritingWitness(t,null));
+test("WE01 hosted fictional: actual gated HTTPS writing and independent persistent continuity",
+  {timeout:300000,skip:process.env.POCKET_WE01_HOSTED_WITNESS!=="1"},t=>runWritingWitness(t,hostedWitnessConfig()));
+function hostedWitnessConfig(){
+  const origin=process.env.WE01_HOSTED_ORIGIN;
+  const commit=process.env.WE01_HOSTED_SHA;
+  const policyId=process.env.WE01_HOSTED_POLICY_ID;
+  const accessSecret=process.env.WE01_HOSTED_ALPHA_SECRET;
+  const db=new URL(process.env.WE01_HOSTED_READONLY_DB);
+  assert.match(origin,/^https:\/\/pocket-we01-fictional(?:-[a-z0-9]+)?\.onrender\.com$/);
+  assert.match(commit,/^[a-f0-9]{40}$/);
+  assert.match(policyId,/^we01-hosted-[a-f0-9-]{36}$/);
+  assert.ok(typeof accessSecret==="string"&&accessSecret.length>=32);
+  assert.ok(/^dpg-[a-z0-9]+-a$/.test(db.hostname)&&db.hostname!=="dpg-da4nb8jtqb8s738ckppg-a"
+    &&db.hostname===process.env.WE01_HOSTED_DB_HOST&&db.pathname==="/pocket_we01_hosted"
+    &&db.username==="pocket_we01_witness"&&!!db.password);
+  return {origin,commit,policyId,accessSecret,db};
+}
+async function runWritingWitness(t,hosted){
+  const db=hosted?.db||new URL(process.env.POCKET_SYNC_DATABASE_URL);
+  if(!hosted) assert.ok(["localhost","127.0.0.1"].includes(db.hostname)&&db.pathname==="/pocket_we01_research");
+  const sql=new Pool({connectionString:db.href,...(hosted?{options:"-c default_transaction_read_only=on"}:{})});
+  const server=hosted?null:https.createServer({cert:fs.readFileSync(process.env.POCKET_P382_CERT),key:fs.readFileSync(process.env.POCKET_P382_KEY)});
   let application,browser,prf;
   t.after(async()=>{prf?.output.fill(0);try{await browser?.close();}finally{
-    if(server.listening)await new Promise(resolve=>server.close(resolve));
+    if(server?.listening)await new Promise(resolve=>server.close(resolve));
     try{await application?.close();}finally{await sql.end();}
   }});
   const {rows:[version]}=await sql.query("SELECT version()");
   assert.match(version.version,/^PostgreSQL 18\./);
-  server.listen(0,"127.0.0.1");await once(server,"listening");
-  const origin="https://localhost:"+server.address().port;
-  const policyId="we01-fictional-"+require("node:crypto").randomUUID();
-  application=createSyncServerApplication({trustedOrigin:origin,rpId:"localhost",rpName:"WE01 fictional research",
-    serviceRoot:SERVICE_ROOT,postgres:{connectionString:db.href},credentialAlgorithms:[-7],
-    ceremonyLifetimeMs:300000,sessionLifetimeMs:2592000000,recoveryProofVerifier:createUnavailableRecoveryProofVerifier(),
-    workingEditionPolicy:{schema:"pocket.working-edition.fictional-owner.v1",policyId,expiresAt:new Date(Date.now()+3600000).toISOString()}});
-  await application.preflight();
-  server.on("request",createProductionIntegrationHandler({application,browserRoot:ROOT,serviceRoot:SERVICE_ROOT}));
+  let origin,policyId;
+  if(hosted){
+    origin=hosted.origin;policyId=hosted.policyId;
+    const {rows:[identity]}=await sql.query("SELECT current_database() AS db, current_user AS role, current_setting('transaction_read_only') AS ro");
+    assert.deepEqual(identity,{db:"pocket_we01_hosted",role:"pocket_we01_witness",ro:"on"});
+    for(const name of ["pocket_sync_records","pocket_sync_heads","pocket_sync_objects"]){
+      const {rows:[r]}=await sql.query("SELECT has_table_privilege(current_user,$1,'INSERT,UPDATE,DELETE,TRUNCATE') AS writable",[name]);
+      assert.equal(r.writable,false);
+      assert.equal((await sql.query("SELECT count(*)::int AS n FROM public."+name)).rows[0].n,0);
+    }
+  }else{
+    server.listen(0,"127.0.0.1");await once(server,"listening");
+    origin="https://localhost:"+server.address().port;
+    policyId="we01-fictional-"+require("node:crypto").randomUUID();
+    application=createSyncServerApplication({trustedOrigin:origin,rpId:"localhost",rpName:"WE01 fictional research",
+      serviceRoot:SERVICE_ROOT,postgres:{connectionString:db.href},credentialAlgorithms:[-7],
+      ceremonyLifetimeMs:300000,sessionLifetimeMs:2592000000,recoveryProofVerifier:createUnavailableRecoveryProofVerifier(),
+      workingEditionPolicy:{schema:"pocket.working-edition.fictional-owner.v1",policyId,expiresAt:new Date(Date.now()+3600000).toISOString()}});
+    await application.preflight();
+    server.on("request",createProductionIntegrationHandler({application,browserRoot:ROOT,serviceRoot:SERVICE_ROOT}));
+  }
   browser=await chromium.launch({executablePath:process.env.CHROME_BIN,headless:true,args:["--disable-dev-shm-usage"]});
-  const a=await openBrowser(browser,origin,false,true);
+  const a=await openBrowser(browser,origin,false,true,hosted);
   prf=await we01VisibleCreate(a);
   assert.equal(prf?.output.length,32);
   const initialRows=(await sql.query("SELECT record_key, record FROM public.pocket_sync_records WHERE collection='pockets'")).rows;
@@ -1051,9 +1103,16 @@ test("WE01 writing-first: visible capture, Filter, Save and fresh browser contin
   await we01Filter(a.page,"elec cal",root);
   await a.page.locator("#search").fill("");
   await rootRow.waitFor({state:"visible"});
-  const b=await openBrowser(browser,origin,false,true);
+  const b=await openBrowser(browser,origin,false,true,hosted);
   await b.page.setViewportSize({width:390,height:844});
-  assert.equal((await b.context.cookies(origin)).length,0);
+  if(hosted){
+    assert.deepEqual((await b.context.cookies(origin)).map(x=>x.name),["__Host-pocket-alpha-access"]);
+    const status=await b.page.evaluate(async ({root,route})=>(await fetch(root+route,{method:"POST",
+      headers:{"Content-Type":"application/json"},body:JSON.stringify({apiVersion:1,operationId:crypto.randomUUID(),
+        accountIntent:"create-new-account",deviceId:crypto.randomUUID()})})).status,{root:SERVICE_ROOT,route:ROUTES.beginRegistration});
+    assert.equal(status,409);
+    assert.equal((await sql.query("SELECT count(*)::int AS n FROM public.pocket_sync_records WHERE collection='accounts'")).rows[0].n,1);
+  }else assert.equal((await b.context.cookies(origin)).length,0);
   assert.equal(await deviceId(b.page,pocket),null);
   await we01VisibleOpen(b,a,prf);
   assert.deepEqual(await readRestrictedCanon(b.page,pocket),canonA);
@@ -1075,11 +1134,114 @@ test("WE01 writing-first: visible capture, Filter, Save and fresh browser contin
   await b.page.locator('.row[data-node-id='+JSON.stringify(root)+']').waitFor({state:"hidden"});
   assert.equal(await b.page.locator('.row[data-node-id='+JSON.stringify(root)+']').count(),0);
   await b.page.locator("#search").fill("");
-  const aFresh=await openBrowser(browser,origin,false,true);
-  assert.equal((await aFresh.context.cookies(origin)).length,0);
+  const aFresh=await openBrowser(browser,origin,false,true,hosted);
+  if(hosted) assert.deepEqual((await aFresh.context.cookies(origin)).map(x=>x.name),["__Host-pocket-alpha-access"]);
+  else assert.equal((await aFresh.context.cookies(origin)).length,0);
   assert.equal(await deviceId(aFresh.page,pocket),null);
   await we01VisibleOpen(aFresh,b,prf);
   assert.deepEqual(await readRestrictedCanon(aFresh.page,pocket),canonB);
   await we01Filter(aFresh.page,"elec ema",root);
   assert.equal((await readRestrictedCanon(aFresh.page,pocket)).nodes.find(x=>x.id===root).label,"Email electrician.");
+}
+
+test("WE01 hosted policy: isolated configuration and native atomic enrolment",{timeout:60000},async t=>{
+  const {createProductionServerConfig}=require("../../../sync-service/pocket-sync-server-config.js");
+  const {createServiceCore}=require("../../../sync-service/pocket-sync-service-core.js");
+  const {createPostgresStore}=require("../../../sync-service/pocket-sync-postgres-store.js");
+  const {createObjectHeadPostgresStore}=require("../../../sync-service/pocket-sync-object-head-postgres-store.js");
+  const crypto=require("node:crypto");
+  const id=()=>crypto.randomBytes(32).toString("base64url");
+  const origin="https://pocket-we01-fictional-test.onrender.com",host=new URL(origin).hostname;
+  const expiresAt=new Date(Date.now()+3600000).toISOString();
+  const owner=id(),policyId="we01-hosted-"+crypto.randomUUID();
+  const env={PORT:"10000",POCKET_SYNC_TRUSTED_ORIGIN:origin,POCKET_SYNC_RP_ID:host,
+    POCKET_SYNC_DATABASE_URL:"postgresql://pocket_we01_hosted_user:fictional-only@dpg-fictionaltest-a/pocket_we01_hosted",
+    POCKET_ALPHA_ACCESS_SECRET:id(),POCKET_WE01_HOSTED_FICTIONAL:"1",POCKET_WE01_HOSTED_POLICY_ID:policyId,
+    POCKET_WE01_HOSTED_EXPIRES_AT:expiresAt,POCKET_WE01_HOSTED_OWNER_ACCOUNT_ID:owner,
+    POCKET_WE01_HOSTED_DB_HOST:"dpg-fictionaltest-a",RENDER_EXTERNAL_URL:origin,RENDER_GIT_COMMIT:"a".repeat(40)};
+  const cfg=createProductionServerConfig({environment:env});
+  assert.equal(cfg.hostedFictional.host,host);
+  assert.equal(cfg.runtime.workingEditionPolicy.hostedOwnerAccountId,owner);
+  const invalid=[
+    {POCKET_WE01_HOSTED_FICTIONAL:"0"},{POCKET_WE01_HOSTED_FICTIONAL:undefined},
+    {POCKET_SYNC_RP_ID:"pocket.murrayhenderson.com.au",POCKET_SYNC_TRUSTED_ORIGIN:"https://pocket.murrayhenderson.com.au"},
+    {RENDER_EXTERNAL_URL:"https://pocket-iqxe.onrender.com"},
+    {POCKET_SYNC_DATABASE_URL:"postgresql://pocket_we01_hosted_user:fictional-only@dpg-da4nb8jtqb8s738ckppg-a/pocket_we01_hosted",
+      POCKET_WE01_HOSTED_DB_HOST:"dpg-da4nb8jtqb8s738ckppg-a"},
+    {POCKET_WE01_HOSTED_DB_HOST:"dpg-other-a"},{POCKET_PROJECT_DOCS_MCP_ROOT:"/forbidden"},
+    {POCKET_WE01_HOSTED_EXPIRES_AT:new Date(Date.now()-1000).toISOString()},
+    {POCKET_WE01_HOSTED_EXPIRES_AT:new Date(Date.now()+3*3600000).toISOString()},
+    {POCKET_WE01_HOSTED_OWNER_ACCOUNT_ID:"invalid"},{RENDER_GIT_COMMIT:"unknown"}
+  ];
+  for(const change of invalid)assert.throws(()=>createProductionServerConfig({environment:{...env,...change}}),
+    e=>e.code==="sync-server-config-invalid");
+  const legacyEnv={PORT:"10000",POCKET_SYNC_TRUSTED_ORIGIN:"https://pocket.murrayhenderson.com.au",
+    POCKET_SYNC_RP_ID:"pocket.murrayhenderson.com.au",POCKET_ALPHA_ACCESS_SECRET:id(),
+    POCKET_SYNC_DATABASE_URL:"postgresql://fictional:fictional@localhost/fictional"};
+  assert.equal(createProductionServerConfig({environment:legacyEnv}).hostedFictional,undefined);
+  assert.throws(()=>createProductionServerConfig({environment:{...legacyEnv,RENDER_EXTERNAL_URL:origin}}));
+  // Real disposable PostgreSQL transaction/unique-key witness; the controlled verifier
+  // is used only in this test to synchronise two competing finish calls.
+  const db=new URL(process.env.POCKET_SYNC_DATABASE_URL);
+  assert.ok(["localhost","127.0.0.1"].includes(db.hostname)&&db.pathname==="/pocket_we01_research");
+  const sql=new Pool({connectionString:db.href});
+  t.after(()=>sql.end());
+  assert.match((await sql.query("SELECT version()")).rows[0].version,/^PostgreSQL 18\./);
+  assert.equal((await sql.query("SELECT count(*)::int AS n FROM public.pocket_sync_records")).rows[0].n,0);
+  let now=Date.now(),arrived=0,release;
+  const barrier=new Promise(resolve=>{release=resolve;});
+  const verifier=Object.freeze({
+    async verifyRegistration(input){
+      if(++arrived===2)release();
+      if(arrived<=2)await barrier;
+      return {credentialId:input.credential.id,publicKey:crypto.randomBytes(64).toString("base64url"),
+        publicKeyAlgorithm:-7,signCount:0,transports:["internal"],backupEligible:true,backedUp:false};
+    },
+    async verifyAuthentication(){throw Error("not part of the controlled verifier test");}
+  });
+  const base={store:createPostgresStore({pool:sql}),objectHeadStore:createObjectHeadPostgresStore({pool:sql}),
+    webAuthnVerifier:verifier,recoveryProofVerifier:Object.freeze({async verifyRecoveryProof(){throw Error("not used");}}),
+    randomBytes:n=>new Uint8Array(crypto.randomBytes(n)),now:()=>now,trustedOrigin:origin,rpId:host,rpName:"Fictional",
+    credentialAlgorithms:[-7],ceremonyLifetimeMs:300000,sessionLifetimeMs:3600000};
+  const core=createServiceCore({...base,workingEditionPolicy:cfg.runtime.workingEditionPolicy});
+  const call=(body,sessionId=null)=>({context:{method:"POST",origin,fetchSite:"same-origin",contentType:"application/json",sessionId},body});
+  const begin=(service,intent="create-new-account")=>service.beginRegistration(call({apiVersion:1,
+    operationId:crypto.randomUUID(),accountIntent:intent,deviceId:crypto.randomUUID()}));
+  const start=async(service,intent="create-new-account")=>{
+    const body={apiVersion:1,operationId:crypto.randomUUID(),accountIntent:intent,deviceId:crypto.randomUUID()};
+    const result=await service.beginRegistration(call(body));
+    return {operationId:body.operationId,deviceId:body.deviceId,ceremonyId:result.body.ceremonyId};
+  };
+  const finish=(service,start)=>{
+    const credentialId=id(),b64=n=>crypto.randomBytes(n).toString("base64url");
+    return service.finishRegistration(call({apiVersion:1,...start,credential:{id:credentialId,rawId:credentialId,
+      response:{clientDataJSON:b64(17),attestationObject:b64(24),authenticatorData:b64(19),
+        transports:["internal"],publicKey:b64(23),publicKeyAlgorithm:-7},
+      authenticatorAttachment:"platform",clientExtensionResults:{prf:{enabled:true}},type:"public-key"}}));
+  };
+  await assert.rejects(begin(core,"create-or-add-credential"),e=>e.code==="service-authorisation-failed");
+  const left=await start(core),right=await start(core);
+  const results=await Promise.allSettled([finish(core,left),finish(core,right)]);
+  assert.equal(arrived,2);
+  const accepted=results.filter(r=>r.status==="fulfilled"),denied=results.filter(r=>r.status==="rejected");
+  assert.equal(accepted.length,1);assert.equal(denied.length,1);
+  assert.ok(["service-random-collision","service-transaction-conflict"].includes(denied[0].reason.code));
+  assert.equal(accepted[0].value.body.accountId,owner);
+  const account=await sql.query("SELECT record_key, record FROM public.pocket_sync_records WHERE collection='accounts'");
+  assert.equal(account.rows.length,1);assert.equal(account.rows[0].record_key,owner);
+  assert.equal(account.rows[0].record.workingEditionPolicyId,policyId);
+  for(const collection of ["credentials","sessions"]){
+    assert.equal((await sql.query("SELECT count(*)::int AS n FROM public.pocket_sync_records WHERE collection=$1",[collection])).rows[0].n,1);
+  }
+  await assert.rejects(begin(core),e=>e.code==="service-random-collision");
+  const read={apiVersion:1,operationId:crypto.randomUUID(),syncedPocketId:crypto.randomUUID()};
+  assert.equal((await core.readRevision(call(read,accepted[0].value.session.sessionId))).body.revision,0);
+  // Deliberately introduce a separate fictional legacy account in this disposable
+  // negative-control database only; its otherwise valid session cannot adopt hosted scope.
+  const legacy=createServiceCore(base);
+  const other=await finish(legacy,await start(legacy));
+  assert.notEqual(other.body.accountId,owner);
+  await assert.rejects(core.readRevision(call(read,other.session.sessionId)),e=>e.code==="service-authorisation-failed");
+  now=Date.parse(expiresAt);
+  await assert.rejects(core.readRevision(call(read,accepted[0].value.session.sessionId)),e=>e.code==="service-authorisation-failed");
 });

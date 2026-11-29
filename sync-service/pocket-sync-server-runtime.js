@@ -91,11 +91,24 @@ function validateConfiguration(value) {
     ? [...CONFIG_FIELDS, "workingEditionPolicy"] : CONFIG_FIELDS;
   exactObject(value, fields);
   if (Object.hasOwn(value, "workingEditionPolicy")) {
-    const policy = exactObject(value.workingEditionPolicy, ["schema", "policyId", "expiresAt"]);
+    const hosted = Object.hasOwn(value.workingEditionPolicy, "hostedOwnerAccountId");
+    const policy = exactObject(value.workingEditionPolicy, hosted
+      ? ["schema", "policyId", "expiresAt", "hostedOwnerAccountId"]
+      : ["schema", "policyId", "expiresAt"]);
     const db = new URL(value.postgres.connectionString);
-    if (policy.schema !== "pocket.working-edition.fictional-owner.v1"
-      || new URL(value.trustedOrigin).hostname !== "localhost" || value.rpId !== "localhost"
-      || !["localhost", "127.0.0.1"].includes(db.hostname) || db.pathname !== "/pocket_we01_research"
+    const origin = new URL(value.trustedOrigin);
+    const eligible = hosted
+      ? /^pocket-we01-fictional(?:-[a-z0-9]+)?\.onrender\.com$/.test(value.rpId)
+        && origin.origin === "https://" + value.rpId
+        && /^dpg-[a-z0-9]+-a$/.test(db.hostname)
+        && db.hostname !== "dpg-da4nb8jtqb8s738ckppg-a"
+        && db.pathname === "/pocket_we01_hosted" && db.username === "pocket_we01_hosted_user"
+        && /^[A-Za-z0-9_-]{43}$/.test(policy.hostedOwnerAccountId)
+        && /^we01-hosted-[a-f0-9-]{36}$/.test(policy.policyId)
+        && Date.parse(policy.expiresAt) > Date.now() && Date.parse(policy.expiresAt) <= Date.now()+2*3600000
+      : origin.hostname === "localhost" && value.rpId === "localhost"
+        && ["localhost", "127.0.0.1"].includes(db.hostname) && db.pathname === "/pocket_we01_research";
+    if (policy.schema !== "pocket.working-edition.fictional-owner.v1" || !eligible
       || typeof policy.policyId !== "string" || !policy.policyId || !Number.isFinite(Date.parse(policy.expiresAt)))
       throw runtimeError();
   }

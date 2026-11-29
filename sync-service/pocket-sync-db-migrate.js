@@ -3,7 +3,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { Pool } = require("pg");
-const { readDatabaseConnection } = require("./pocket-sync-server-config.js");
+const { readDatabaseConnection, createProductionServerConfig } = require("./pocket-sync-server-config.js");
 const { verifyPocketSyncSchema, safeSchemaComponent } = require("./pocket-sync-postgres-schema.js");
 const {
   verifyPocketProjectDocumentsSchema,
@@ -51,14 +51,15 @@ function migrationDiagnostic(error) {
   return `Pocket Sync migration failed: ${stage}${component}\n`;
 }
 
-async function applyLocalMigration(connectionString) {
+async function applyLocalMigration(connectionString, hostedFictional = false) {
   if (typeof connectionString !== "string" || connectionString.length < 1
       || connectionString !== connectionString.trim()) {
     throw migrationError("configuration");
   }
   let migrations;
   try {
-    migrations = MIGRATION_PATHS.map((migrationPath) => fs.readFileSync(migrationPath, "utf8"));
+    migrations = (hostedFictional ? MIGRATION_PATHS.slice(0,3) : MIGRATION_PATHS)
+      .map((migrationPath) => fs.readFileSync(migrationPath, "utf8"));
   } catch (_error) { throw migrationError("migration-file"); }
   if (migrations.some((sql) => typeof sql !== "string" || sql.length < 1)) {
     throw migrationError("migration-file");
@@ -82,7 +83,7 @@ async function applyLocalMigration(connectionString) {
       throw migrationError("schema-verify", safeSchemaComponent(error));
     }
     try {
-      await verifyPocketProjectDocumentsSchema(pool);
+      if (!hostedFictional) await verifyPocketProjectDocumentsSchema(pool);
     } catch (error) {
       throw migrationError("project-documents-schema-verify", safeProjectDocumentsSchemaComponent(error));
     }
@@ -93,9 +94,19 @@ async function applyLocalMigration(connectionString) {
 
 async function runMigration() {
   let connectionString;
-  try { connectionString = readDatabaseConnection({ environment: process.env }); }
+  let hostedFictional = false;
+  try {
+    if (Object.keys(process.env).some(k=>k.startsWith("POCKET_WE01_HOSTED_"))
+        || /^https:\/\/pocket-we01-fictional(?:-[a-z0-9]+)?\.onrender\.com$/.test(process.env.RENDER_EXTERNAL_URL||"")
+        || /^pocket-we01-fictional(?:-[a-z0-9]+)?\.onrender\.com$/.test(process.env.POCKET_SYNC_RP_ID||"")) {
+      const config = createProductionServerConfig({environment:process.env});
+      if (!config.hostedFictional) throw migrationError("configuration");
+      hostedFictional = true;
+      connectionString = config.runtime.postgres.connectionString;
+    } else connectionString = readDatabaseConnection({ environment: process.env });
+  }
   catch (_error) { throw migrationError("configuration"); }
-  try { await applyLocalMigration(connectionString); }
+  try { await applyLocalMigration(connectionString, hostedFictional); }
   catch (error) {
     const stage = safeStage(error);
     throw migrationError(stage, stage === "schema-verify" ? safeSchemaComponent(error)

@@ -1236,10 +1236,14 @@ function validateRpId(rpId, trustedOrigin) {
 function validateFactoryConfig(input) {
   exactObject(input, [...FACTORY_FIELDS, "workingEditionPolicy"], FACTORY_FIELDS, "service-core-invalid");
   if (input.workingEditionPolicy !== undefined) {
-    const policy = exactObject(input.workingEditionPolicy, ["schema", "policyId", "expiresAt"],
+    const policy = exactObject(input.workingEditionPolicy, ["schema", "policyId", "expiresAt", "hostedOwnerAccountId"],
       ["schema", "policyId", "expiresAt"], "service-core-invalid");
-    if (policy.schema !== WE01_POLICY_SCHEMA || input.rpId !== "localhost"
-        || new URL(input.trustedOrigin).hostname !== "localhost") throw serviceError("service-core-invalid");
+    const hosted = Object.hasOwn(policy, "hostedOwnerAccountId");
+    const origin = new URL(input.trustedOrigin);
+    if (policy.schema !== WE01_POLICY_SCHEMA || (hosted
+      ? (!/^pocket-we01-fictional(?:-[a-z0-9]+)?\.onrender\.com$/.test(input.rpId)
+        || origin.origin !== "https://" + input.rpId || !/^[A-Za-z0-9_-]{43}$/.test(policy.hostedOwnerAccountId))
+      : (input.rpId !== "localhost" || origin.hostname !== "localhost"))) throw serviceError("service-core-invalid");
     identifier(policy.policyId, "service-core-invalid");
     isoTimestamp(policy.expiresAt);
   }
@@ -1736,6 +1740,9 @@ function validateRotateRecoveryRequest(input) {
 function createServiceCore(input) {
   const config = validateFactoryConfig(input);
   const we01Policy = config.workingEditionPolicy || null;
+  // A server-authorised fictional enrolment has exactly one account key.
+  // The existing transactional account insert/unique key consumes it atomically.
+  const hostedOwnerAccountId = we01Policy?.hostedOwnerAccountId || null;
   const {
     store,
     objectHeadStore,
@@ -1778,7 +1785,10 @@ function createServiceCore(input) {
       ["context", "body"],
       "service-request-context-invalid"
     );
-    return Object.freeze({ context: validateContext(request.context), body: request.body });
+    const context = validateContext(request.context);
+    if (hostedOwnerAccountId && Date.parse(we01Policy.expiresAt) <= clockMilliseconds())
+      throw serviceError("service-authorisation-failed", 403);
+    return Object.freeze({ context, body: request.body });
   }
 
   function clockMilliseconds() {
@@ -2231,6 +2241,10 @@ function createServiceCore(input) {
     }
     const account = await readRecord(transaction, COLLECTIONS.accounts, session.accountId, locked);
     if (account === null) throw serviceError("service-state-invalid", 500);
+    if (hostedOwnerAccountId && (account.accountId !== hostedOwnerAccountId
+        || account.workingEditionPolicyId !== we01Policy.policyId
+        || Date.parse(we01Policy.expiresAt) <= clockMilliseconds()))
+      throw serviceError("service-authorisation-failed", 403);
     if (locked && Date.parse(session.expiresAt) <= clockMilliseconds())
       throw serviceError("service-session-expired", 401, { clearSession: true });
     const credentials = await loadAccountCredentials(transaction, account);
@@ -2581,6 +2595,9 @@ function createServiceCore(input) {
     const { context, body } = invocation(value);
     const request = validateBeginRegistrationRequest(body);
     const at = clockMilliseconds();
+    if (hostedOwnerAccountId && (request.accountIntent === "create-new-account"
+        ? context.sessionId !== null : context.sessionId === null))
+      throw serviceError("service-authorisation-failed", 403);
     const digest = beginDigest("registration", request, context.sessionId);
     return transact("readwrite", async (transaction) => {
       const existing = await readRecord(transaction, COLLECTIONS.ceremonies, request.operationId);
@@ -2622,7 +2639,8 @@ function createServiceCore(input) {
           credentials = authorised.credentials;
         }
       }
-      const accountId = createNewAccount || account === null ? randomToken() : account.accountId;
+      const accountId = createNewAccount || account === null
+        ? (hostedOwnerAccountId || randomToken()) : account.accountId;
       const prfEvaluationInput = createNewAccount || account === null
         ? randomToken()
         : account.prfEvaluationInput;
@@ -2943,6 +2961,10 @@ function createServiceCore(input) {
       }
       ensurePendingCeremony(ceremony, "registration", request, context, digest, commitAt);
       const accountIntent = storedRegistrationIntent(ceremony);
+      if (hostedOwnerAccountId && (ceremony.accountId !== hostedOwnerAccountId
+          || Date.parse(we01Policy.expiresAt) <= clockMilliseconds()
+          || (accountIntent === "create-new-account" ? context.sessionId !== null : context.sessionId === null)))
+        throw serviceError("service-authorisation-failed", 403);
       if (accountIntent !== prepared.accountIntent
           || ceremony.storeVersion !== prepared.ceremony.storeVersion) {
         throw serviceError("service-transaction-conflict", 409, { retryable: true });

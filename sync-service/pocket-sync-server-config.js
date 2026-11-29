@@ -133,14 +133,53 @@ function createLocalServerConfig(input) {
   });
 }
 
+// Hosted fictional mode is explicit, bounded, isolated, and off by default.
+// The gate credential is issued exclusively to the approved fictional witness.
+// No live Project Documents credentials are permitted in this process.
+function hostedFictionalConfig(environment, runtime) {
+  if (environment.POCKET_WE01_HOSTED_FICTIONAL === undefined) {
+    if (Object.keys(environment).some(k=>k.startsWith("POCKET_WE01_HOSTED_"))
+        || /^https:\/\/pocket-we01-fictional(?:-[a-z0-9]+)?\.onrender\.com$/.test(environment.RENDER_EXTERNAL_URL||"")
+        || /^pocket-we01-fictional(?:-[a-z0-9]+)?\.onrender\.com$/.test(runtime.rpId)) throw configError();
+    return null;
+  }
+  if (environment.POCKET_WE01_HOSTED_FICTIONAL !== "1"
+      || Object.keys(environment).some(k=>k.startsWith("POCKET_PROJECT_DOCS_"))) throw configError();
+  const origin = runtime.trustedOrigin;
+  const host = runtime.rpId;
+  const db = new URL(runtime.postgres.connectionString);
+  const policyId = required(environment, "POCKET_WE01_HOSTED_POLICY_ID");
+  const expiresAt = required(environment, "POCKET_WE01_HOSTED_EXPIRES_AT");
+  const hostedOwnerAccountId = required(environment, "POCKET_WE01_HOSTED_OWNER_ACCOUNT_ID");
+  const commit = required(environment, "RENDER_GIT_COMMIT");
+  if (!/^pocket-we01-fictional(?:-[a-z0-9]+)?\.onrender\.com$/.test(host)
+      || origin !== "https://" + host
+      || required(environment, "RENDER_EXTERNAL_URL") !== origin
+      || !/^dpg-[a-z0-9]+-a$/.test(db.hostname) || db.hostname === "dpg-da4nb8jtqb8s738ckppg-a"
+      || db.hostname !== required(environment,"POCKET_WE01_HOSTED_DB_HOST")
+      || !["postgres:","postgresql:"].includes(db.protocol) || db.pathname !== "/pocket_we01_hosted"
+      || db.username !== "pocket_we01_hosted_user" || !db.password || db.search || db.hash
+      || !/^we01-hosted-[a-f0-9-]{36}$/.test(policyId)
+      || !/^[A-Za-z0-9_-]{43}$/.test(hostedOwnerAccountId)
+      || !Number.isFinite(Date.parse(expiresAt)) || new Date(expiresAt).toISOString() !== expiresAt
+      || Date.parse(expiresAt) <= Date.now() || Date.parse(expiresAt) > Date.now()+2*3600000
+      || !/^[a-f0-9]{40}$/.test(commit)) throw configError();
+  return Object.freeze({host,commit,expiresAt,policy:Object.freeze({
+    schema:"pocket.working-edition.fictional-owner.v1",policyId,expiresAt,hostedOwnerAccountId,
+  })});
+}
+
 function createProductionServerConfig(input) {
   exactObject(input, PRODUCTION_CONFIG_FIELDS);
   if (!isObject(input.environment)) throw configError();
   const environment = input.environment;
-  const runtime = createApplicationConfig(environment, "Pocket");
+  const baseRuntime = createApplicationConfig(environment, "Pocket");
+  const hostedFictional = hostedFictionalConfig(environment, baseRuntime);
+  const runtime = hostedFictional ? Object.freeze({...baseRuntime, workingEditionPolicy: hostedFictional.policy}) : baseRuntime;
   return Object.freeze({
     runtime,
     application: runtime,
+    ...(hostedFictional ? {hostedFictional} : {}),
     productionShell: Object.freeze({ alphaAccessSecret: productionAlphaAccessSecret(environment) }),
     listen: Object.freeze({ host: "0.0.0.0", port: localPort(required(environment, "PORT")) }),
   });
