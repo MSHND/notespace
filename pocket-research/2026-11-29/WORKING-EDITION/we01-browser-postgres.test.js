@@ -80,7 +80,7 @@ async function activate(page) {
   }, SEED);
 }
 
-async function openWithSyncedFixturePasskey(reader, writer, prf) {
+async function openWithSyncedFixturePasskey(reader, writer, prf, closeWriter = false) {
   const { credentials } = await writer.cdp.send("WebAuthn.getCredentials", {
     authenticatorId: writer.authenticatorId,
   });
@@ -92,6 +92,10 @@ async function openWithSyncedFixturePasskey(reader, writer, prf) {
     });
   } catch {
     throw new Error("Disposable CDP passkey import failed");
+  }
+  if (closeWriter) {
+    await writer.context.close();
+    assert.equal(writer.page.isClosed(), true);
   }
   return reader.page.evaluate(async ({ id, salt, output }) => {
     const nativeGet = navigator.credentials.get;
@@ -543,8 +547,10 @@ test("WE01 restricted new owner: permanent identity, atomic receipt, independent
   assert.ok(rootA.unitId!==root&&childA.unitId!==child&&rootA.unitId!==childA.unitId);
   assert.equal(canonA.nodes.find(x=>x.id===child).parentId,root);
   const b=await openBrowser(browser,origin);
+  assert.equal((await b.context.cookies(origin)).length,0);
   assert.equal(await deviceId(b.page,pocket),null);
-  assert.equal((await openWithSyncedFixturePasskey(b,a,prf)).ok,true);
+  assert.deepEqual(await contents(b.page),[]);
+  assert.equal((await openWithSyncedFixturePasskey(b,a,prf,true)).ok,true);
   const canonB=await readRestrictedCanon(b.page,pocket);
   assert.deepEqual(canonB,canonA);
   await b.page.evaluate(id=>{state.selectedId=id;renameSelected();},root);

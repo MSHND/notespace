@@ -111,3 +111,153 @@ jobs:
 
       - name: Pocket static check
         run: npm run check
+
+
+  we01-fictional:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/development/working-edition' && github.event.head_commit.message == 'WE01-FICTIONAL-RUN-1'
+    name: WE01 fictional / ${{ matrix.witness }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - witness: native
+            database: pocket_p537_research
+          - witness: legacy
+            database: pocket_we01_research
+          - witness: restricted
+            database: pocket_we01_research
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: we01_disposable_test_only
+          POSTGRES_DB: ${{ matrix.database }}
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d ${{ matrix.database }}"
+          --health-interval 5s --health-timeout 3s --health-retries 15
+    steps:
+      - name: Checkout exact approved candidate
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Establish Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Verify eligible disposable runner before migration or product execution
+        shell: bash
+        env:
+          WE01_SHA: ${{ github.sha }}
+          WE01_WITNESS: ${{ matrix.witness }}
+          WE01_DB: ${{ matrix.database }}
+          WE01_PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$WE01_SHA"
+          test "$(git log -1 --format=%B)" = "WE01-FICTIONAL-RUN-1"
+          test "$(git rev-parse --is-shallow-repository)" = false
+          test -z "$(git status --porcelain)"
+          case "$(node --version)" in v24.*) ;; *) exit 1 ;; esac
+          case "$WE01_WITNESS:$WE01_DB" in
+            native:pocket_p537_research|legacy:pocket_we01_research|restricted:pocket_we01_research) ;;
+            *) exit 1 ;;
+          esac
+          test -n "$WE01_PG_CONTAINER"
+          test "$(docker port "$WE01_PG_CONTAINER" 5432/tcp)" = "127.0.0.1:5432"
+          version="$(docker exec "$WE01_PG_CONTAINER" psql -X -U postgres -d "$WE01_DB" -Atqc 'SHOW server_version_num')"
+          test "$version" -ge 180000 && test "$version" -lt 190000
+          test "$(docker exec "$WE01_PG_CONTAINER" psql -X -U postgres -d "$WE01_DB" -Atqc "SELECT count(*) FROM pg_tables WHERE schemaname='public'")" = 0
+          if [[ "$WE01_WITNESS" != native ]]; then
+            CHROME_BIN="$(command -v google-chrome || command -v chromium || command -v chromium-browser)"
+            test -x "$CHROME_BIN"
+          fi
+          printf 'WE01_PREFLIGHT sha=%s witness=%s postgres=%s loopback-only=true empty-public-schema=true\n' "$WE01_SHA" "$WE01_WITNESS" "$version"
+
+      - name: Install established locked dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Install established browser test dependency
+        if: matrix.witness != 'native'
+        run: npm install --no-save --package-lock=false --ignore-scripts --no-audit --no-fund playwright-core@1.55.0
+
+      - name: Migrate only fresh disposable PostgreSQL and verify empty native tables
+        shell: bash
+        env:
+          POCKET_SYNC_DATABASE_URL: postgresql://postgres:we01_disposable_test_only@127.0.0.1:5432/${{ matrix.database }}
+          WE01_DB: ${{ matrix.database }}
+          WE01_PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          test "$POCKET_SYNC_DATABASE_URL" = "postgresql://postgres:we01_disposable_test_only@127.0.0.1:5432/$WE01_DB"
+          test "$(docker port "$WE01_PG_CONTAINER" 5432/tcp)" = "127.0.0.1:5432"
+          test "$(docker exec "$WE01_PG_CONTAINER" psql -X -U postgres -d "$WE01_DB" -Atqc "SELECT count(*) FROM pg_tables WHERE schemaname='public'")" = 0
+          npm run sync:db:migrate
+          for table in pocket_sync_heads pocket_sync_objects pocket_sync_records; do
+            test "$(docker exec "$WE01_PG_CONTAINER" psql -X -U postgres -d "$WE01_DB" -Atqc "SELECT count(*) FROM public.$table")" = 0
+          done
+          printf 'WE01_DISPOSABLE_SCHEMA_EMPTY=true\n'
+
+      - name: Execute one existing fictional native or browser witness
+        shell: bash
+        env:
+          WE01_WITNESS: ${{ matrix.witness }}
+          POCKET_SYNC_DATABASE_URL: postgresql://postgres:we01_disposable_test_only@127.0.0.1:5432/${{ matrix.database }}
+          POCKET_P537_DISPOSABLE_ONLY: 'yes'
+        run: |
+          set -euo pipefail
+          umask 077
+          tmp="$(mktemp -d "$RUNNER_TEMP/we01.XXXXXXXX")"
+          trap 'rm -rf -- "$tmp"' EXIT
+          tap="$tmp/result.tap"
+          file=pocket-research/2026-11-29/WORKING-EDITION/we01-browser-postgres.test.js
+          case "$WE01_WITNESS" in
+            native)
+              file=pocket-research/2026-11-16/CHROMIUM-POSTGRES/p537-head-operation-postgres.test.js
+              label='P537 native PostgreSQL atomic Head and exact operation settlement'
+              limit=75
+              ;;
+            legacy)
+              label='WE01 diagnostic:'
+              limit=180
+              ;;
+            restricted)
+              label='WE01 restricted new owner:'
+              limit=210
+              ;;
+            *) exit 1 ;;
+          esac
+          if [[ "$WE01_WITNESS" != native ]]; then
+            export POCKET_P382_CERT="$tmp/localhost.crt" POCKET_P382_KEY="$tmp/localhost.key"
+            openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 1 \
+              -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+              -keyout "$POCKET_P382_KEY" -out "$POCKET_P382_CERT" >/dev/null 2>&1
+            chmod 600 "$POCKET_P382_KEY"
+            CHROME_BIN="$(command -v google-chrome || command -v chromium || command -v chromium-browser)"
+            export CHROME_BIN
+          fi
+          status=0
+          timeout --signal=TERM --kill-after=10s "${limit}s" node --test --test-reporter=tap \
+            --test-name-pattern="^$label" "$file" >"$tap" 2>&1 || status=$?
+          # Emit only fixed test labels/counts and repository-relative stack locations.
+          # Never publish raw TAP assertion values, credentials, envelopes, or key material.
+          grep -E '^(# (tests|pass|fail|cancelled|skipped|todo) [0-9]+|(not )?ok [0-9]+ - (P537 native PostgreSQL atomic Head and exact operation settlement|WE01 diagnostic: actual connected root capture, cancel, child connection, encrypted Save and fresh browser readback|WE01 restricted new owner: permanent identity, atomic receipt, independent reopen and receipt withdrawal))$' "$tap" || true
+          grep -Eo 'pocket-research/[0-9-]+/(WORKING-EDITION|CHROMIUM-POSTGRES)/[A-Za-z0-9.-]+\.test\.js:[0-9]+:[0-9]+' "$tap" | sort -u | head -20 || true
+          printf 'WE01_WITNESS=%s exit=%s\n' "$WE01_WITNESS" "$status"
+          test "$status" = 0
+          test "$(grep -Ec "^ok [0-9]+ - $label.*$" "$tap")" = 1
+          test "$(sed -n 's/^# pass \([0-9][0-9]*\)$/\1/p' "$tap" | tail -1)" = 1
+          for key in fail cancelled todo; do
+            test "$(sed -n "s/^# $key \([0-9][0-9]*\)$/\1/p" "$tap" | tail -1)" = 0
+          done
+          printf 'WE01_SELECTED_WITNESS_PASS=%s\n' "$WE01_WITNESS"
