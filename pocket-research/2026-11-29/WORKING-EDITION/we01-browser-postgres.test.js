@@ -1045,7 +1045,7 @@ async function runWritingWitness(t,hosted){
     await application.preflight();
     server.on("request",createProductionIntegrationHandler({application,browserRoot:ROOT,serviceRoot:SERVICE_ROOT}));
   }
-  browser=await chromium.launch({executablePath:process.env.CHROME_BIN,headless:true,args:["--disable-dev-shm-usage"]});
+  browser=await chromium.launch({executablePath:process.env.CHROME_BIN,headless:true,chromiumSandbox: Boolean(hosted),args:["--disable-dev-shm-usage"]});
   const a=await openBrowser(browser,origin,false,true,hosted);
   prf=await we01VisibleCreate(a);
   assert.equal(prf?.output.length,32);
