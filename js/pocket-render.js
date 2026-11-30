@@ -549,6 +549,22 @@ function renderTree(options = {}) {
             setStatus("Paper could not open this thought. Your existing editor remains available.", "warn");
           }
         }).setAttribute("data-paper-open", "");
+        action("Write in context", () => {
+          // Resolve the actual current result again after pending query changes.
+          window.settlePocketPendingFilterRender?.({ preserveScroll: false });
+          const currentRow = typeof getMountedMainRowForNodeId === "function"
+            ? getMountedMainRowForNodeId(node.id) : null;
+          if (!(currentRow instanceof HTMLElement) || !currentRow.isConnected
+              || !el.treeRoot.contains(currentRow)
+              || !currentRow.querySelector("[data-paper-context]")) {
+            setStatus("This thought is no longer in the current results.", "warn");
+            return;
+          }
+          const returnToFilter = filterWordRuns(cleanText(el.search.value, 120)).length > 0;
+          if (!window.PocketNodePopoutEditor?.openContextPaper(node.id, { returnToFilter })) {
+            setStatus("Writing in this context is not available. Nothing was added.", "warn");
+          }
+        }).setAttribute("data-paper-context", "");
         action("Edit thought", () => {
           // Use the ordinary guarded rename command, not a second editor.
           state.selectedId = node.id;

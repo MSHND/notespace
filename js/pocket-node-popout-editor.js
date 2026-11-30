@@ -497,9 +497,35 @@
     return openIntegratedPaper({ ...sourceIdentityFromPayload(identity),
       title: "New thought", text: "", body: "" }, { creating: true });
   }
+  // Context is an explicit current node selection, never a query or selectedId fallback.
+  function capturePaperContext(parentId) {
+    const node = popoutTarget().getById(parentId);
+    if (!node || node.id !== parentId || isManagedSystemBucketNode(node)) return null;
+    const payload = popoutModel().buildPayload(node);
+    if (!payload.originalUpdatedAt || validateSourceIdentity(payload)) return null;
+    return Object.freeze({ id: node.id, parentId: node.parentId || "root",
+      updatedAt: payload.originalUpdatedAt, title: payload.title, path: payload.path || payload.title });
+  }
+  function contextParentCurrent(context) {
+    if (!context) return true;
+    const current = capturePaperContext(context.id);
+    return !!current && current.parentId === context.parentId
+      && current.updatedAt === context.updatedAt && current.title === context.title
+      && current.path === context.path;
+  }
+  function openContextPaper(parentId, options = {}) {
+    if (integratedPaper || typeof global.capturePocketEditorSourceIdentity !== "function") return false;
+    const identity = sourceIdentityFromPayload(global.capturePocketEditorSourceIdentity());
+    if (!blankCaptureCurrent(identity)) return false;
+    const context = capturePaperContext(parentId);
+    if (!context) return false;
+    return openIntegratedPaper({ ...identity, title: "New thought in " + context.title,
+      path: context.path, text: "", body: "" }, { creating: true, context,
+      returnToFilter: options.returnToFilter === true });
+  }
   async function saveNewPaper(s) {
-    if (s.creationAttempted || !blankCaptureCurrent(s.payload)
-        || typeof addItemsFromPrimaryAction !== "function"
+    if (s.creationAttempted || !blankCaptureCurrent(s.payload) || !contextParentCurrent(s.context)
+        || (s.context ? typeof insertChildUnder !== "function" : typeof addItemsFromPrimaryAction !== "function")
         || typeof commitInlineEdit !== "function"
         || typeof discardNewInlineProvisional !== "function") {
       return rejection("blank-capture-not-current", "New thought capture is no longer available.", "New thought not saved — draft retained");
@@ -513,23 +539,27 @@
     if (!prepared.ok) return prepared;
     s.creationAttempted = true;
     let provisionalId = "";
+    const parentId = s.context ? s.context.id : "root";
     try {
-      addItemsFromPrimaryAction({ rootOnly: true });
+      if (s.context) insertChildUnder(parentId);
+      else addItemsFromPrimaryAction({ rootOnly: true });
       provisionalId = state.inlineEdit?.id || "";
       if (!provisionalId || state.inlineEdit?.isNew !== true
-          || state.nodes.find(node => node.id === provisionalId)?.parentId !== "root"
-          || !paperAuthorityCurrent(s.payload) || !global.canModifyPocket()) {
-        throw new Error("New root refused");
+          || state.nodes.find(node => node.id === provisionalId)?.parentId !== parentId
+          || !paperAuthorityCurrent(s.payload) || !global.canModifyPocket()
+          || !contextParentCurrent(s.context)) {
+        throw new Error("New thought placement refused");
       }
       const committed = commitInlineEdit(provisionalId, title);
-      if (!committed?.ok || committed.id !== provisionalId) throw new Error("Root commit refused");
-      // Creation is now a local operation. Never create a second root on retry.
+      if (!committed?.ok || committed.id !== provisionalId) throw new Error("New thought commit refused");
+      // Creation is now a local operation. Never create a second thought on retry.
       s.appliedPending = true;
       const node = popoutTarget().getById(provisionalId);
-      if (!node || !paperAuthorityCurrent(s.payload)) throw new Error("Created root unavailable");
+      if (!node || node.parentId !== parentId || !paperAuthorityCurrent(s.payload))
+        throw new Error("Created thought unavailable");
       const next = popoutModel().buildPayload(node);
       if (validateSourceIdentity(next) || next.id !== provisionalId || !next.originalUpdatedAt)
-        throw new Error("Created root source refused");
+        throw new Error("Created thought source refused");
       s.payload = next;
       s.creating = false;
       s.label.textContent = next.title;
@@ -554,13 +584,14 @@
   }
   function openIntegratedPaper(payload, options = {}) {
     const creating = options.creating === true;
+    const context = creating ? options.context || null : null;
     if (integratedPaper || !paperAuthorityCurrent(payload) || validateSourceIdentity(payload)
         || typeof workingEditionPaperPreview !== "function" || !workingEditionPaperPreview()
         || typeof global.canModifyPocket !== "function" || !global.canModifyPocket()
         || popoutWindow().hasUnsavedChanges()
         || (typeof global.hasUnsavedDetailsEditorChanges === "function" && global.hasUnsavedDetailsEditorChanges())
         || (typeof global.hasUnsavedInlineTitleDraft === "function" && global.hasUnsavedInlineTitleDraft())
-        || (creating ? !blankCaptureCurrent(payload) : !payload.originalUpdatedAt)
+        || (creating ? !blankCaptureCurrent(payload) || !contextParentCurrent(context) : !payload.originalUpdatedAt)
         || typeof payload.text !== "string") return false;
 
     const doc = global.document;
@@ -590,13 +621,14 @@
     };
     const save = button(bar, "save"), saveClose = button(bar, "save & close");
     const saveNew = button(bar, "save & new");
-    saveNew.title = "Save this thought and begin a fresh Paper";
+    saveNew.title = context ? "Save this thought and begin another in the same context"
+      : "Save this thought and begin a fresh Paper";
     const close = button(bar, "Tree");
     close.setAttribute("aria-label", "Close editor");
     close.title = "Return to Tree";
     const filter = button(bar, "Filter");
     filter.title = "Find a thought in Pocket";
-    const defaultCloseDestination = !creating && options.returnToFilter === true ? "filter" : "tree";
+    const defaultCloseDestination = (!creating || context) && options.returnToFilter === true ? "filter" : "tree";
     let closeDestination = defaultCloseDestination;
     if (defaultCloseDestination === "filter") saveClose.title = "Save and return to Filter";
     const desk = make("div", normal, "paperDesk");
@@ -619,7 +651,7 @@
     const discard = button(decision, "Exit without saving");
     const cancel = button(decision, "Go back to editing");
     const s = { payload: { ...payload }, dialog, field, label, save, saveClose, saveNew, status, warning, decisionSave, discard,
-      draft: payload.text, dirty: false, busy: false, invalid: false, appliedPending: false, creating, creationAttempted: false };
+      draft: payload.text, dirty: false, busy: false, invalid: false, appliedPending: false, creating, context, creationAttempted: false };
     const owns = () => integratedPaper === s && dialog.isConnected && dialog.open;
     const setStatusText = (message, kind = "") => {
       status.className = "paperStatus" + (kind ? " " + kind : "");
@@ -682,9 +714,10 @@
     // Only a settled or clean document may give way to another draft.
     function startNextPaper() {
       if (!owns() || s.busy || s.invalid || s.dirty || s.appliedPending
-          || !blankCaptureCurrent(s.payload)) return false;
-      if (!finishClose()) return false;
-      if (!openBlankPaper()) {
+          || !blankCaptureCurrent(s.payload) || !contextParentCurrent(s.context)) return false;
+      if (!finishClose(defaultCloseDestination === "filter" && s.context ? "filter" : "tree")) return false;
+      const opened = s.context ? openContextPaper(s.context.id, { returnToFilter: defaultCloseDestination === "filter" }) : openBlankPaper();
+      if (!opened) {
         setStatus("Fresh Paper could not open. Your existing thought remains in Pocket.", "warn");
         return false;
       }
@@ -842,5 +875,5 @@
   });
 
   global.PocketNodePopoutEditor = Object.freeze({ open: open, apply: apply, applyAndSave: applyAndSave,
-    openBlankPaper, isIntegratedPaperOpen, hasIntegratedPaperDraft, refreshIntegratedPaperAuthority, getPaperFocusGeneration });
+    openBlankPaper, openContextPaper, isIntegratedPaperOpen, hasIntegratedPaperDraft, refreshIntegratedPaperAuthority, getPaperFocusGeneration });
 })(window);

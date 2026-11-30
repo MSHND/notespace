@@ -1783,6 +1783,144 @@ async function runFindResumePaper(browser,origin,client,prf,sql,pocket,before,ex
   assert.deepEqual(await readPaperCanon(fresh.page,pocket),after);
   assert.equal(fresh.responses.slice(raceOffset).filter(x=>x.route===ROUTES.compareAndSetShadowHead).length,0);
   assert.equal(await fresh.page.evaluate(()=>hasPocketUnsavedChanges()),false);
+  await runContextPaper(browser,origin,fresh,prf,sql,pocket,after,existingId);
+}
+
+async function runContextPaper(browser,origin,client,prf,sql,pocket,baseline,parentId){
+  const page=client.page, search=page.locator("#search");
+  const surface=page.getByRole("dialog",{name:"Paper writing surface",exact:true});
+  const field=surface.getByRole("textbox",{name:"Paper",exact:true});
+  const query="follow-up seedlings", missing="unmatched fictional context phrase";
+  const parent=baseline.nodes.find(n=>n.id===parentId);
+  assert.ok(parent);
+  const parentRow=page.locator('.row[data-node-id='+JSON.stringify(parentId)+']');
+  const action=parentRow.getByRole("button",{name:"Write in context",exact:true});
+  await search.fill("");
+  await action.waitFor({state:"visible"});
+  const staleOffset=client.responses.length;
+  await page.evaluate(({parentId,missing})=>{
+    const row=Array.from(document.querySelectorAll(".row[data-node-id]")).find(r=>r.dataset.nodeId===parentId);
+    const button=row?.querySelector("[data-paper-context]");
+    const search=document.getElementById("search");
+    if(!button||!button.isConnected||search.value!=="") throw Error("Expected current unfiltered context action");
+    search.value=missing;
+    search.dispatchEvent(new Event("input",{bubbles:true}));
+    if(!button.isConnected) throw Error("Expected pending Filter render");
+    button.click();
+  },{parentId,missing});
+  assert.equal(await surface.isVisible(),false);
+  assert.equal(await action.count(),0);
+  assert.deepEqual(await readPaperCanon(page,pocket),baseline);
+  assert.equal(client.responses.slice(staleOffset).filter(x=>x.route===ROUTES.compareAndSetShadowHead).length,0);
+  assert.equal(await page.evaluate(()=>hasPocketUnsavedChanges()),false);
+
+  async function proveNew(before,title,text,expectedParent,offset){
+    const settlements=client.responses.slice(offset).filter(x=>x.route===ROUTES.compareAndSetShadowHead&&x.response.request().postDataJSON().workingEdition==="settle");
+    assert.equal(settlements.length,1);
+    assert.equal(settlements[0].response.status(),200);
+    const head=await observeRestrictedReceipt(sql,pocket,settlements[0].response.request().postDataJSON());
+    assert.equal(head.revision,before.head.revision+1);
+    const accepted=await readPaperCanon(page,pocket);
+    assert.deepEqual(accepted.head,head);
+    assert.equal(accepted.nodes.length,before.nodes.length+1);
+    assert.equal(accepted.metadata.units.length,before.metadata.units.length+1);
+    const added=accepted.nodes.find(n=>!before.nodes.some(x=>x.id===n.id));
+    assert.ok(added);
+    assert.deepEqual(added,{id:added.id,parentId:expectedParent,label:title,text});
+    const unit=accepted.metadata.units.find(x=>x.nodeId===added.id);
+    assert.ok(unit&&unit.unitId!==added.id&&!before.metadata.units.some(x=>x.unitId===unit.unitId));
+    for(const n of before.nodes) assert.deepEqual(accepted.nodes.find(x=>x.id===n.id),n);
+    for(const u of before.metadata.units){
+      const actual=accepted.metadata.units.find(x=>x.nodeId===u.nodeId);
+      if(u.nodeId===expectedParent){
+        assert.ok(actual);
+        assert.notEqual(actual.versionId,u.versionId);
+        assert.deepEqual(actual,{...u,versionId:actual.versionId});
+        const effect=accepted.metadata.lastChange.effects.find(x=>x.nodeId===u.nodeId);
+        assert.ok(effect&&effect.unitId===u.unitId&&effect.originalVersionId===u.versionId&&effect.acceptedVersionId===actual.versionId);
+      }else assert.deepEqual(actual,u);
+    }
+    const effect=accepted.metadata.lastChange.effects.find(x=>x.nodeId===added.id);
+    assert.ok(effect&&effect.unitId===unit.unitId&&effect.originalVersionId===null&&effect.acceptedVersionId===unit.versionId);
+    assert.equal(await page.evaluate(()=>hasPocketUnsavedChanges()),false);
+    return {accepted,id:added.id};
+  }
+  // Search text alone does not place a thought, even with a previously selected row.
+  await page.getByRole("button",{name:"Write on Paper",exact:true}).click();
+  await page.waitForFunction(()=>document.activeElement?.id==="paperText"&&!document.activeElement.readOnly);
+  assert.equal(await surface.locator(".paperThought").textContent(),"New thought");
+  assert.equal(await field.inputValue(),"");
+  const localBefore=await contents(page);
+  const unrelated="Fictional independent capture.";
+  await page.keyboard.type(unrelated);
+  assert.deepEqual(await contents(page),localBefore);
+  const unrelatedOffset=client.responses.length;
+  await surface.getByRole("button",{name:"save & close",exact:true}).click();
+  await surface.waitFor({state:"hidden",timeout:45000});
+  const root=await proveNew(baseline,unrelated,unrelated,"root",unrelatedOffset);
+
+  await we01Filter(page,query,parentId);
+  const pagesBefore=client.context.pages().length;
+  const openContext=async()=>{
+    await action.click();
+    await page.waitForFunction(()=>document.activeElement?.id==="paperText"&&!document.activeElement.readOnly);
+    assert.equal(await surface.locator(".paperThought").textContent(),"New thought in "+parent.label);
+    assert.equal(await field.inputValue(),"");
+    assert.equal(await surface.evaluate(n=>n.matches(":modal")),true);
+    assert.equal(client.context.pages().length,pagesBefore);
+    assert.equal(await surface.getByRole("button",{name:"save & close",exact:true}).getAttribute("title"),"Save and return to Filter");
+  };
+  const focusSearch=async()=>{
+    await surface.waitFor({state:"hidden",timeout:45000});
+    await page.waitForFunction(()=>document.activeElement?.id==="search");
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+    assert.equal(await page.evaluate(()=>document.activeElement?.id==="search"),true);
+    assert.equal(await search.inputValue(),query);
+  };
+  const discardOffset=client.responses.length;
+  const localContextBefore=await contents(page);
+  await openContext();
+  await page.keyboard.type("Private fictional contextual draft.");
+  assert.deepEqual(await contents(page),localContextBefore);
+  await page.keyboard.press("Escape");
+  const decision=surface.getByRole("dialog",{name:"Unsaved changes",exact:true});
+  await decision.getByRole("button",{name:"Go back to editing",exact:true}).click();
+  assert.equal(await field.inputValue(),"Private fictional contextual draft.");
+  await page.keyboard.press("Escape");
+  await decision.getByRole("button",{name:"Exit without saving",exact:true}).click();
+  await focusSearch();
+  assert.deepEqual(await readPaperCanon(page,pocket),root.accepted);
+  assert.equal(client.responses.slice(discardOffset).filter(x=>x.route===ROUTES.compareAndSetShadowHead).length,0);
+  assert.equal(await page.evaluate(()=>hasPocketUnsavedChanges()),false);
+
+  await openContext();
+  const title="Fictional watering note.",body=title+"\nWater the imaginary seedlings.";
+  await page.keyboard.type(title);
+  await field.press("Enter");
+  await field.pressSequentially("Water the imaginary seedlings.");
+  assert.equal(await field.inputValue(),body);
+  assert.deepEqual(await contents(page),localContextBefore);
+  const offset=client.responses.length;
+  await surface.getByRole("button",{name:"save & new",exact:true}).click();
+  await page.waitForFunction(()=>document.activeElement?.id==="paperText"&&document.activeElement.value===""&&!document.activeElement.readOnly,null,{timeout:45000});
+  assert.equal(await surface.locator(".paperThought").textContent(),"New thought in "+parent.label);
+  assert.equal(await field.inputValue(),"");
+  const first=await proveNew(root.accepted,title,body,parentId,offset);
+  const secondTitle="Fictional mulch note.";
+  await page.keyboard.type(secondTitle);
+  const secondOffset=client.responses.length;
+  await surface.getByRole("button",{name:"save & close",exact:true}).click();
+  await focusSearch();
+  const second=await proveNew(first.accepted,secondTitle,secondTitle,parentId,secondOffset);
+  assert.notEqual(first.id,second.id);
+  await we01Filter(page,"imaginary seedlings",first.id);
+  const fresh=await openBrowser(browser,origin,false,true,null);
+  assert.equal((await fresh.context.cookies(origin)).length,0);
+  assert.equal(await deviceId(fresh.page,pocket),null);
+  await we01VisibleOpen(fresh,client,prf);
+  assert.deepEqual(await readPaperCanon(fresh.page,pocket),second.accepted);
+  await we01Filter(fresh.page,"imaginary seedlings",first.id);
+  await we01Filter(fresh.page,"fictional mulch note",second.id);
 }
 
 test("Pocket Paper: native document editing and protected persistent reopen",{timeout:330000},t=>runWritingWitness(t,null,true));
