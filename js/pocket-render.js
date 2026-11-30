@@ -532,7 +532,9 @@ function renderTree(options = {}) {
         };
         action("Open Paper", () => {
           // Integrated presentation; the existing canonical editor checks source and revision.
-          window.PocketNodePopoutEditor?.open(node.id, { paperMode: true });
+          if (!window.PocketNodePopoutEditor?.open(node.id, { paperMode: true, returnToFilter: filtering })) {
+            setStatus("Paper could not open this thought. Your existing editor remains available.", "warn");
+          }
         });
         action("Edit thought", () => {
           // Use the ordinary guarded rename command, not a second editor.

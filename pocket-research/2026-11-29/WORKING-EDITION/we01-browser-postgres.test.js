@@ -1609,7 +1609,101 @@ async function runPrimaryFilterTransition(browser,origin,client,prf,sql,pocket,b
   await we01VisibleOpen(fresh,client,prf);
   assert.deepEqual(await readPaperCanon(fresh.page,pocket),after);
   await we01Filter(fresh.page,"transition saved",added.id);
+  await runFindResumePaper(browser,origin,fresh,prf,sql,pocket,after,existingId);
 }
+async function runFindResumePaper(browser,origin,client,prf,sql,pocket,before,existingId){
+  const page=client.page;
+  const query="fictional herbs";
+  const original=before.nodes.find(n=>n.id===existingId);
+  const oldUnit=before.metadata.units.find(u=>u.nodeId===existingId);
+  assert.ok(original&&oldUnit);
+  await we01Filter(page,query,existingId);
+  const row=page.locator('.row[data-node-id='+JSON.stringify(existingId)+']');
+  const surface=page.getByRole("dialog",{name:"Paper writing surface",exact:true});
+  const field=surface.getByRole("textbox",{name:"Paper",exact:true});
+  const search=page.locator("#search");
+  const pagesBefore=client.context.pages().length;
+  const focusSearch=async()=>{
+    await surface.waitFor({state:"hidden",timeout:45000});
+    await page.waitForFunction(()=>document.activeElement?.id==="search");
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+    assert.equal(await page.evaluate(()=>document.activeElement?.id==="search"),true);
+    assert.equal(await search.inputValue(),query);
+  };
+  const openResult=async(expected)=>{
+    await row.getByRole("button",{name:"Open Paper",exact:true}).click();
+    await page.waitForFunction(()=>document.activeElement?.id==="paperText"&&!document.activeElement.readOnly);
+    assert.equal(await field.inputValue(),expected);
+    assert.equal(await surface.evaluate(node=>node.matches(":modal")),true);
+    assert.equal(client.context.pages().length,pagesBefore);
+  };
+  const noChangeStart=client.responses.length;
+  await openResult(original.text);
+  await field.press("Control+End");
+  await field.press("Enter");
+  await page.keyboard.type("Private fictional result draft.");
+  await page.keyboard.press("Escape");
+  const decision=surface.getByRole("dialog",{name:"Unsaved changes",exact:true});
+  await decision.waitFor({state:"visible"});
+  await decision.getByRole("button",{name:"Go back to editing",exact:true}).click();
+  await page.waitForFunction(()=>document.activeElement?.id==="paperText");
+  assert.equal(await field.inputValue(),original.text+"\nPrivate fictional result draft.");
+  await page.keyboard.press("Escape");
+  await decision.getByRole("button",{name:"Exit without saving",exact:true}).click();
+  await focusSearch();
+  assert.deepEqual(await readPaperCanon(page,pocket),before);
+  assert.equal(client.responses.slice(noChangeStart).filter(x=>x.route===ROUTES.compareAndSetShadowHead).length,0);
+  assert.equal(await page.evaluate(()=>hasPocketUnsavedChanges()),false);
+
+  await openResult(original.text);
+  await field.press("Control+End");
+  await field.press("Enter");
+  await page.keyboard.type("Fictional follow-up seedlings.");
+  const expected=original.text+"\nFictional follow-up seedlings.";
+  assert.equal(await field.inputValue(),expected);
+  const offset=client.responses.length;
+  await surface.getByRole("button",{name:"save & close",exact:true}).click();
+  await focusSearch();
+  const settlements=client.responses.slice(offset).filter(x=>x.route===ROUTES.compareAndSetShadowHead&&x.response.request().postDataJSON().workingEdition==="settle");
+  assert.equal(settlements.length,1);
+  assert.equal(settlements[0].response.status(),200);
+  const head=await observeRestrictedReceipt(sql,pocket,settlements[0].response.request().postDataJSON());
+  assert.equal(head.revision,before.head.revision+1);
+  const after=await readPaperCanon(page,pocket);
+  assert.deepEqual(after.head,head);
+  assert.equal(after.nodes.length,before.nodes.length);
+  assert.equal(after.metadata.units.length,before.metadata.units.length);
+  assert.deepEqual(after.nodes.find(n=>n.id===existingId),{...original,text:expected});
+  const newUnit=after.metadata.units.find(u=>u.nodeId===existingId);
+  assert.equal(newUnit.unitId,oldUnit.unitId);
+  assert.notEqual(newUnit.versionId,oldUnit.versionId);
+  for(const n of before.nodes.filter(n=>n.id!==existingId)) assert.deepEqual(after.nodes.find(x=>x.id===n.id),n);
+  for(const u of before.metadata.units.filter(u=>u.nodeId!==existingId)) assert.deepEqual(after.metadata.units.find(x=>x.nodeId===u.nodeId),u);
+  assert.equal(await page.evaluate(()=>hasPocketUnsavedChanges()),false);
+  await we01Filter(page,"follow-up seedlings",existingId);
+  const fresh=await openBrowser(browser,origin,false,true,null);
+  assert.equal((await fresh.context.cookies(origin)).length,0);
+  assert.equal(await deviceId(fresh.page,pocket),null);
+  await we01VisibleOpen(fresh,client,prf);
+  assert.deepEqual(await readPaperCanon(fresh.page,pocket),after);
+  await we01Filter(fresh.page,"follow-up seedlings",existingId);
+  const freshSurface=fresh.page.getByRole("dialog",{name:"Paper writing surface",exact:true});
+  const freshField=freshSurface.getByRole("textbox",{name:"Paper",exact:true});
+  const freshOffset=fresh.responses.length;
+  await fresh.page.locator('.row[data-node-id='+JSON.stringify(existingId)+']').getByRole("button",{name:"Open Paper",exact:true}).click();
+  await fresh.page.waitForFunction(()=>document.activeElement?.id==="paperText"&&!document.activeElement.readOnly);
+  assert.equal(await freshField.inputValue(),expected);
+  await freshSurface.getByRole("button",{name:"save & new",exact:true}).click();
+  await fresh.page.waitForFunction(()=>document.activeElement?.id==="paperText"&&document.activeElement.value===""&&!document.activeElement.readOnly);
+  assert.equal(await freshField.inputValue(),"");
+  await freshSurface.getByRole("button",{name:"Filter",exact:true}).click();
+  await freshSurface.waitFor({state:"hidden"});
+  await fresh.page.waitForFunction(()=>document.activeElement?.id==="search");
+  assert.deepEqual(await readPaperCanon(fresh.page,pocket),after);
+  assert.equal(fresh.responses.slice(freshOffset).filter(x=>x.route===ROUTES.compareAndSetShadowHead).length,0);
+  assert.equal(await fresh.page.evaluate(()=>hasPocketUnsavedChanges()),false);
+}
+
 test("Pocket Paper: native document editing and protected persistent reopen",{timeout:330000},t=>runWritingWitness(t,null,true));
 
 test("WE01 hosted policy: isolated configuration and native atomic enrolment",{timeout:60000},async t=>{

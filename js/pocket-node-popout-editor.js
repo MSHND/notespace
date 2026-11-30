@@ -48,7 +48,7 @@
         if (typeof setStatus === "function") setStatus("This item needs its existing editor.", "warn");
         return false;
       }
-      return openIntegratedPaper(payload);
+      return openIntegratedPaper(payload, { returnToFilter: options.returnToFilter === true });
     }
     if (!popoutWindow().open(payload)) return false;
     console.info("[node popout editor] opened");
@@ -593,7 +593,9 @@
     close.title = "Return to Tree";
     const filter = button(bar, "Filter");
     filter.title = "Find a thought in Pocket";
-    let closeDestination = "tree";
+    const defaultCloseDestination = !creating && options.returnToFilter === true ? "filter" : "tree";
+    let closeDestination = defaultCloseDestination;
+    if (defaultCloseDestination === "filter") saveClose.title = "Save and return to Filter";
     const desk = make("div", normal, "paperDesk");
     const field = make("textarea", desk, "paperSheet");
     field.id = "paperText";
@@ -664,7 +666,7 @@
       }
       return true;
     }
-    function requestClose(destination = "tree") {
+    function requestClose(destination = defaultCloseDestination) {
       if (!owns() || s.busy) return;
       refreshIntegratedPaperAuthority();
       closeDestination = destination === "filter" ? "filter" : "tree";
@@ -787,7 +789,7 @@
       }
       if (ev.key==="Escape") {
         ev.preventDefault(); ev.stopPropagation();
-        if (!decision.hidden) { closeDestination = "tree"; hideDecision(); } else requestClose();
+        if (!decision.hidden) { closeDestination = defaultCloseDestination; hideDecision(); } else requestClose();
         return;
       }
       if (!decision.hidden && ["ArrowUp","ArrowDown"].includes(ev.key)) {
@@ -799,7 +801,7 @@
     });
     dialog.addEventListener("cancel", ev => { ev.preventDefault(); requestClose(); });
     save.addEventListener("click", () => void savePaper(false));
-    saveClose.addEventListener("click", () => { closeDestination = "tree"; void savePaper(true); });
+    saveClose.addEventListener("click", () => { closeDestination = defaultCloseDestination; void savePaper(true); });
     saveNew.addEventListener("click", () => void savePaper(false, true));
     close.addEventListener("click", () => requestClose("tree"));
     filter.addEventListener("click", () => requestClose("filter"));
@@ -807,7 +809,7 @@
     discard.addEventListener("click", () => {
       if (!s.busy && (!s.appliedPending || s.invalid)) finishClose(closeDestination);
     });
-    cancel.addEventListener("click", () => { closeDestination = "tree"; hideDecision(); });
+    cancel.addEventListener("click", () => { closeDestination = defaultCloseDestination; hideDecision(); });
     integratedPaper = s;
     try {
       doc.body.appendChild(dialog);
