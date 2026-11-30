@@ -1396,6 +1396,99 @@ async function runPaperWitness(browser,origin,client,prf,sql,pocket,root,child,b
   assert.equal(fresh.context.pages().length,freshPages);
   await freshRow.getByRole("button",{name:"Open Paper",exact:true}).waitFor({state:"visible"});
   assert.deepEqual(await readPaperCanon(fresh.page,pocket),after);
+  await runContinuousPaperCapture(browser,origin,fresh,prf,sql,pocket,after,root,child);
+}
+
+async function runContinuousPaperCapture(browser,origin,client,prf,sql,pocket,baseline,root,child){
+  const page=client.page;
+  const rootRow=page.locator('.row[data-node-id='+JSON.stringify(root)+']');
+  const childRow=page.locator('.row[data-node-id='+JSON.stringify(child)+']');
+  await page.locator("#search").fill("");
+  const expand=rootRow.getByRole("button",{name:"Expand branch",exact:true});
+  if(await expand.count()) await expand.click();
+  await childRow.getByRole("button",{name:"Select branch",exact:true}).click();
+  assert.equal(await page.evaluate(()=>state.selectedId),child);
+  const entry=page.getByRole("button",{name:"Write on Paper",exact:true});
+  const surface=page.getByRole("dialog",{name:"Paper writing surface",exact:true});
+  const field=surface.getByRole("textbox",{name:"Paper",exact:true});
+  const localBefore=await contents(page);
+  const pagesBefore=client.context.pages().length;
+  const start=client.responses.length;
+  await entry.click();
+  await field.waitFor({state:"visible"});
+  await page.waitForFunction(()=>document.activeElement?.id==="paperText");
+  assert.equal(await field.inputValue(),"");
+  assert.equal(await field.isEditable(),true);
+  assert.deepEqual(await contents(page),localBefore);
+  await page.keyboard.type("Discard a populated Pocket draft.");
+  assert.deepEqual(await contents(page),localBefore);
+  await surface.getByRole("button",{name:"Close editor",exact:true}).click();
+  await surface.getByRole("button",{name:"Exit without saving",exact:true}).click();
+  await surface.waitFor({state:"hidden"});
+  assert.deepEqual(await readPaperCanon(page,pocket),baseline);
+  assert.equal(client.responses.slice(start).filter(x=>x.route===ROUTES.compareAndSetShadowHead).length,0);
+  assert.equal(await page.evaluate(()=>hasPocketUnsavedChanges()),false);
+  await entry.click();
+  await field.waitFor({state:"visible"});
+  await page.waitForFunction(()=>document.activeElement?.id==="paperText");
+  await page.keyboard.type("Garden plan.");
+  await field.press("Enter");
+  await field.pressSequentially("Plant fictional herbs.");
+  const firstText="Garden plan.\nPlant fictional herbs.";
+  assert.equal(await field.inputValue(),firstText);
+  assert.deepEqual(await contents(page),localBefore);
+
+  async function proveNew(before,title,body,offset){
+    const settlements=client.responses.slice(offset).filter(x=>x.route===ROUTES.compareAndSetShadowHead&&x.response.request().postDataJSON().workingEdition==="settle");
+    assert.equal(settlements.length,1);
+    assert.equal(settlements[0].response.status(),200);
+    const head=await observeRestrictedReceipt(sql,pocket,settlements[0].response.request().postDataJSON());
+    assert.equal(head.revision,before.head.revision+1);
+    const accepted=await readPaperCanon(page,pocket);
+    assert.deepEqual(accepted.head,head);
+    assert.equal(accepted.nodes.length,before.nodes.length+1);
+    assert.equal(accepted.metadata.units.length,before.metadata.units.length+1);
+    for(const node of before.nodes) assert.deepEqual(accepted.nodes.find(x=>x.id===node.id),node);
+    for(const unit of before.metadata.units) assert.deepEqual(accepted.metadata.units.find(x=>x.nodeId===unit.nodeId),unit);
+    const added=accepted.nodes.find(x=>!before.nodes.some(n=>n.id===x.id));
+    assert.ok(added);
+    assert.deepEqual(added,{id:added.id,parentId:"root",label:title,text:body});
+    const unit=accepted.metadata.units.find(x=>x.nodeId===added.id);
+    assert.ok(unit&&unit.unitId!==added.id&&!before.metadata.units.some(x=>x.unitId===unit.unitId));
+    assert.equal(await page.evaluate(()=>hasPocketUnsavedChanges()),false);
+    return {accepted,id:added.id};
+  }
+
+  const firstOffset=client.responses.length;
+  await surface.getByRole("button",{name:"save & new",exact:true}).click();
+  await page.waitForFunction(()=>document.activeElement?.id==="paperText"&&document.activeElement.value===""&&!document.activeElement.readOnly,null,{timeout:45000});
+  assert.equal(await field.inputValue(),"");
+  assert.equal(client.context.pages().length,pagesBefore);
+  const first=await proveNew(baseline,"Garden plan.",firstText,firstOffset);
+  await page.keyboard.type("Music notes.");
+  await field.press("Enter");
+  await field.pressSequentially("Practise fictional rhythms.");
+  const secondText="Music notes.\nPractise fictional rhythms.";
+  assert.equal(await field.inputValue(),secondText);
+  const secondOffset=client.responses.length;
+  await surface.getByRole("button",{name:"save",exact:true}).click();
+  await surface.locator("#paperSaveState.saved").waitFor({state:"visible",timeout:45000});
+  assert.equal(await surface.locator("#paperSaveState").textContent(),"saved");
+  const second=await proveNew(first.accepted,"Music notes.",secondText,secondOffset);
+  assert.notEqual(first.id,second.id);
+  await surface.getByRole("button",{name:"Close editor",exact:true}).click();
+  await surface.waitFor({state:"hidden"});
+  await we01Filter(page,"fictional herbs",first.id);
+  await we01Filter(page,"fictional rhythms",second.id);
+  await page.locator("#search").fill("");
+  const reopened=await openBrowser(browser,origin,false,true,null);
+  assert.equal((await reopened.context.cookies(origin)).length,0);
+  assert.equal(await deviceId(reopened.page,pocket),null);
+  await we01VisibleOpen(reopened,client,prf);
+  assert.deepEqual(await readPaperCanon(reopened.page,pocket),second.accepted);
+  await we01Filter(reopened.page,"fictional herbs",first.id);
+  await we01Filter(reopened.page,"fictional rhythms",second.id);
+  assert.equal(await reopened.page.getByRole("button",{name:"Write on Paper",exact:true}).count(),1);
 }
 test("Pocket Paper: native document editing and protected persistent reopen",{timeout:330000},t=>runWritingWitness(t,null,true));
 

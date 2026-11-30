@@ -641,6 +641,25 @@ function renderTree(options = {}) {
   }
 
   el.treeRoot.innerHTML = "";
+  // Main-level capture is independent of selected Tree rows and Filter results.
+  // Keep the original empty-Pocket entry and every existing Tree action.
+  if (paperPreview && Array.isArray(state.nodes) && state.nodes.length > 0
+      && !focusRoot && !state.inlineEdit?.id && window.canModifyPocket?.()) {
+    const entry = document.createElement("li");
+    entry.className = "treeEmptyHint we01NewPaper";
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "emptyStateAction";
+    button.textContent = "Write on Paper";
+    button.title = "Start a fresh top-level thought";
+    button.addEventListener("click", ev => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (!window.PocketNodePopoutEditor?.openBlankPaper?.()) setStatus("Paper is not available for this Pocket.", "warn");
+    });
+    entry.appendChild(button);
+    el.treeRoot.appendChild(entry);
+  }
   for (const n of rendered) el.treeRoot.appendChild(n);
   if (rendered.length === 0) {
     el.treeRoot.appendChild(buildEmptyState(query, focusRoot));
@@ -693,18 +712,18 @@ function maxSiblingOrder(parentId) {
   return max;
 }
 
-function addItemsFromPrimaryAction() {
+function addItemsFromPrimaryAction(options = {}) {
   if (typeof requirePocketFileForChanges === "function" && !requirePocketFileForChanges()) return;
   const map = nodeMap();
   const selectedId = cleanText(state.selectedId, 80);
   const focusId = cleanText(state.focusRootId, 80);
 
-  if (selectedId && map.has(selectedId)) {
+  if (options?.rootOnly !== true && selectedId && map.has(selectedId)) {
     insertSiblingBelow(selectedId);
     return;
   }
 
-  if (focusId && map.has(focusId)) {
+  if (options?.rootOnly !== true && focusId && map.has(focusId)) {
     insertChildUnder(focusId);
     return;
   }

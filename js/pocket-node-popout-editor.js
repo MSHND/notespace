@@ -473,6 +473,7 @@
     s.label.removeAttribute("title");
     s.save.disabled = true;
     s.saveClose.disabled = true;
+    s.saveNew.disabled = true;
     s.decisionSave.disabled = true;
     s.discard.disabled = false;
     s.warning.textContent = "This former-source draft is concealed. Exiting discards the private draft.";
@@ -484,7 +485,7 @@
   function blankCaptureCurrent(payload) {
     return paperAuthorityCurrent(payload) && payload.sourceOwnerKind === "synced"
       && typeof global.canModifyPocket === "function" && global.canModifyPocket()
-      && Array.isArray(state.nodes) && state.nodes.length === 0
+      && Array.isArray(state.nodes)
       && !state.inlineEdit?.id && !state.focusRootId && !hasUnsavedOps();
   }
   function openBlankPaper() {
@@ -510,9 +511,10 @@
     s.creationAttempted = true;
     let provisionalId = "";
     try {
-      addItemsFromPrimaryAction();
+      addItemsFromPrimaryAction({ rootOnly: true });
       provisionalId = state.inlineEdit?.id || "";
       if (!provisionalId || state.inlineEdit?.isNew !== true
+          || state.nodes.find(node => node.id === provisionalId)?.parentId !== "root"
           || !paperAuthorityCurrent(s.payload) || !global.canModifyPocket()) {
         throw new Error("New root refused");
       }
@@ -584,6 +586,8 @@
       return btn;
     };
     const save = button(bar, "save"), saveClose = button(bar, "save & close");
+    const saveNew = button(bar, "save & new");
+    saveNew.title = "Save this thought and begin a fresh Paper";
     const close = button(bar, "Tree");
     close.setAttribute("aria-label", "Close editor");
     close.title = "Return to Tree";
@@ -596,7 +600,7 @@
     field.autofocus = true;
     field.value = payload.text;
     field.readOnly = true;
-    save.disabled = saveClose.disabled = true;
+    save.disabled = saveClose.disabled = saveNew.disabled = true;
     const decision = make("section", dialog, "paperDecision");
     decision.hidden = true;
     decision.setAttribute("role", "dialog");
@@ -606,7 +610,7 @@
     const decisionSave = button(decision, "Save & close");
     const discard = button(decision, "Exit without saving");
     const cancel = button(decision, "Go back to editing");
-    const s = { payload: { ...payload }, dialog, field, label, save, saveClose, status, warning, decisionSave, discard,
+    const s = { payload: { ...payload }, dialog, field, label, save, saveClose, saveNew, status, warning, decisionSave, discard,
       draft: payload.text, dirty: false, busy: false, invalid: false, appliedPending: false, creating, creationAttempted: false };
     const owns = () => integratedPaper === s && dialog.isConnected && dialog.open;
     const setStatusText = (message, kind = "") => {
@@ -650,7 +654,7 @@
         if (s.payload.id && typeof focusRowByNodeId === "function") {
           focusRowByNodeId(s.payload.id, { instant: true });
         } else {
-          doc.querySelector("#treeRoot .we01BlankPaper .emptyStateAction")?.focus({preventScroll:true});
+          doc.querySelector("#treeRoot .we01NewPaper .emptyStateAction, #treeRoot .we01BlankPaper .emptyStateAction")?.focus({preventScroll:true});
         }
       }
       return true;
@@ -661,21 +665,34 @@
       if (s.dirty || s.appliedPending) showDecision();
       else finishClose();
     }
-    async function savePaper(closeAfter) {
+    // Only a settled or clean document may give way to another draft.
+    function startNextPaper() {
+      if (!owns() || s.busy || s.invalid || s.dirty || s.appliedPending
+          || !blankCaptureCurrent(s.payload)) return false;
+      if (!finishClose()) return false;
+      if (!openBlankPaper()) {
+        setStatus("Fresh Paper could not open. Your existing thought remains in Pocket.", "warn");
+        return false;
+      }
+      return true;
+    }
+    async function savePaper(closeAfter, nextAfter = false) {
       if (!owns() || s.busy || s.invalid) return;
       refreshIntegratedPaperAuthority();
       if (s.invalid) return;
       if (!s.dirty && !s.appliedPending) {
         hideDecision();
         if (closeAfter) finishClose();
-        else setStatusText("no changes");
+        else if (nextAfter && !s.creating) {
+          if (!startNextPaper() && owns()) setStatusText("no changes — fresh Paper unavailable");
+        } else setStatusText("no changes");
         return;
       }
       hideDecision();
       s.busy = true;
       s.draft = field.value;
       field.readOnly = true;
-      save.disabled = saveClose.disabled = close.disabled = true;
+      save.disabled = saveClose.disabled = saveNew.disabled = close.disabled = true;
       setStatusText("saving…");
       let result;
       try {
@@ -699,13 +716,18 @@
       close.disabled = false;
       if (s.invalid) return;
       field.readOnly = false;
-      save.disabled = saveClose.disabled = false;
+      save.disabled = saveClose.disabled = saveNew.disabled = false;
       if (result?.ok && (result.exported || result.reason === "unchanged")) {
         s.dirty = false;
         s.appliedPending = false;
         setStatusText(result.exported ? "saved" : "no changes", result.exported ? "saved" : "");
         if (closeAfter) finishClose();
-        else field.focus({preventScroll:true});
+        else if (nextAfter) {
+          if (!startNextPaper() && owns()) {
+            setStatusText(result.exported ? "saved — fresh Paper unavailable" : "no changes — fresh Paper unavailable", result.exported ? "saved" : "");
+            field.focus({preventScroll:true});
+          }
+        } else field.focus({preventScroll:true});
       } else {
         s.dirty = true;
         setStatusText(result?.status || "Save not completed — changes retained", "failed");
@@ -772,6 +794,7 @@
     dialog.addEventListener("cancel", ev => { ev.preventDefault(); requestClose(); });
     save.addEventListener("click", () => void savePaper(false));
     saveClose.addEventListener("click", () => void savePaper(true));
+    saveNew.addEventListener("click", () => void savePaper(false, true));
     close.addEventListener("click", requestClose);
     decisionSave.addEventListener("click", () => void savePaper(true));
     discard.addEventListener("click", () => {
@@ -784,7 +807,7 @@
       dialog.showModal();
       if (!owns() || !paperAuthorityCurrent(s.payload)) throw new Error("Paper opening refused");
       field.readOnly = false;
-      save.disabled = saveClose.disabled = false;
+      save.disabled = saveClose.disabled = saveNew.disabled = false;
       field.focus({preventScroll:true});
       return true;
     } catch (_error) {
