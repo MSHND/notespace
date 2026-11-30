@@ -1572,7 +1572,21 @@ async function runPrimaryFilterTransition(browser,origin,client,prf,sql,pocket,b
   await decision.waitFor({state:"visible"});
   await decision.getByRole("button",{name:"Save & close",exact:true}).click();
   await surface.waitFor({state:"hidden",timeout:45000});
+  try {
   await page.waitForFunction(()=>document.activeElement?.id==="search");
+    // Observe the actual browser after queued Tree animation-frame callbacks.
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+    assert.equal(await page.evaluate(()=>document.activeElement?.id==="search"),true);
+  } catch (error) {
+    const focus=await page.evaluate(()=>{
+      const active=document.activeElement;
+      return {search:active?.id==="search",treeWrap:active===document.querySelector("#treeWrap"),
+        row:!!active?.closest(".row"),paper:!!active?.closest("#paperText"),
+        open:window.PocketNodePopoutEditor?.isIntegratedPaperOpen?.()===true};
+    });
+    console.log("PAPER_FILTER_FOCUS search="+focus.search+" treeWrap="+focus.treeWrap+" row="+focus.row+" paper="+focus.paper+" open="+focus.open);
+    throw error;
+  }
   const settlements=client.responses.slice(offset).filter(x=>x.route===ROUTES.compareAndSetShadowHead&&x.response.request().postDataJSON().workingEdition==="settle");
   assert.equal(settlements.length,1);
   assert.equal(settlements[0].response.status(),200);
