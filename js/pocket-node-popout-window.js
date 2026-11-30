@@ -259,13 +259,19 @@
     if (!record || !livePopups.has(record) || record.startupState !== "pending") return false;
     removeStartupListener(record);
     try {
+      const session = ownedSession(record);
       if (!isOpen(record.window)
           || record.window.opener !== global
-          || !ownedSession(record)) {
+          || !session) {
         return failPendingStartup(record, helpers);
       }
       record.startupState = "ready";
       if (typeof record.window.focus === "function") record.window.focus();
+      if (record.paperMode === true
+          && (typeof session.activatePaper !== "function"
+              || session.activatePaper(ownerToken, record.popupToken) !== true)) {
+        return failPendingStartup(record, helpers);
+      }
       return true;
     } catch (_error) {
       return failPendingStartup(record, helpers);
@@ -330,6 +336,7 @@
       popupToken: popupToken,
       targetName: targetName,
       nodeId: nodeIdFromPayload(payload),
+      paperMode: payload?.paperMode === true && payload?.readOnly !== true,
       startupState: "pending",
       startupListener: null
     };

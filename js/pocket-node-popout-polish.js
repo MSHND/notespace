@@ -356,8 +356,10 @@
     if (!pane) return false;
     doc.__pocketP210PolishInstalled = true;
 
-    installOpeningFocus(doc, payloadFromDocument(doc));
     const payload = payloadFromDocument(doc);
+    // Paper has a native textarea and a verified runtime activation owner.
+    if (payload?.paperMode === true) return true;
+    installOpeningFocus(doc, payload);
 
     let comfortQueued = false;
     const scheduleComfort = () => {

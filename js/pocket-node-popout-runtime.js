@@ -22,6 +22,7 @@
     var pane = document.getElementById("outlinePane");
     var paper = payload.paperMode === true && !readOnly ? document.getElementById("paperText") : null;
     if (payload.paperMode === true && !readOnly && !paper) return false;
+    var paperReady = false, paperActive = false;
     var saveState = document.getElementById("saveState");
     var saveBtn = document.getElementById("saveBtn");
     var saveCloseBtn = document.getElementById("saveCloseBtn");
@@ -511,22 +512,46 @@
       return false;
     }
     function matchesSession(a, b) { return a === ownerToken && b === popupToken; }
-    window.PocketNodePopoutSession = Object.freeze({ getIdentity: function () { return { ownerToken, popupToken }; }, matches: matchesSession, hasUnsavedChanges: function () { return !readOnly && dirty; }, requestUnsavedProtection: function (a,b) { return matchesSession(a,b) && dirty && showUnsavedDialog(); }, requestOwnedClose: function (a,b) { if (!matchesSession(a,b) || (!readOnly && dirty)) return false; allowedToClose = true; window.close(); return true; } });
+    // Paper must not depend on a frame callback in a new/background window.
+    // Only the verified opener may activate the fully installed editor.
+    function focusInitialPaper() {
+      if (!paperActive || !paper.isConnected || !unsavedDialog.hidden || editGeneration !== 0) return false;
+      var active = document.activeElement;
+      if (active === paper) return true;
+      if (active && active !== document.body && active !== document.documentElement) return false;
+      paper.focus({preventScroll:true});
+      if (document.activeElement !== paper) return false;
+      paper.setSelectionRange(paper.value.length,paper.value.length);
+      return true;
+    }
+    function activatePaper(a,b) {
+      if (!paper || !paperReady || paperActive || readOnly || !matchesSession(a,b)
+          || !hasCompleteSaveContext() || !paper.isConnected || document.getElementById("paperText") !== paper) return false;
+      paperActive = true;
+      paper.readOnly = false;
+      saveBtn.disabled = false;
+      saveCloseBtn.disabled = false;
+      // One immediate attempt after owner-confirmed startup, with at most
+      // one activation-event fallback. Never steal a chosen control's focus.
+      if (!focusInitialPaper()) window.addEventListener("focus",focusInitialPaper,{once:true});
+      return true;
+    }
+    window.PocketNodePopoutSession = Object.freeze({ getIdentity: function () { return { ownerToken, popupToken }; }, matches: matchesSession, ...(paper ? { activatePaper: activatePaper } : {}), hasUnsavedChanges: function () { return !readOnly && dirty; }, requestUnsavedProtection: function (a,b) { return matchesSession(a,b) && dirty && showUnsavedDialog(); }, requestOwnedClose: function (a,b) { if (!matchesSession(a,b) || (!readOnly && dirty)) return false; allowedToClose = true; window.close(); return true; } });
     function discardAndClose() { allowedToClose = true; dirty = false; if (completeOwnedClose()) return; window.close(); }
     function adoptAcceptedResult(result) { if (!result || result.applied !== true) return; if (typeof result.nodeUpdatedAt === "string" && result.nodeUpdatedAt) { payload.originalUpdatedAt = result.nodeUpdatedAt; payload.updatedAt = result.nodeUpdatedAt; } var identity = result.sourceIdentity; if (!result.ok || !result.exported || !identity || !Number.isSafeInteger(identity.fileSessionId)) return; payload.fileSessionId = identity.fileSessionId; payload.sourceFileName = typeof identity.sourceFileName === "string" ? identity.sourceFileName : ""; payload.sourcePipSession = identity.sourcePipSession === true; if (typeof identity.sourceOwnerKind === "string") payload.sourceOwnerKind = identity.sourceOwnerKind; if (typeof identity.sourceVaultSessionId === "string") payload.sourceVaultSessionId = identity.sourceVaultSessionId; }
     function failureDetails(result) { var reason = result && result.reason || "save-failed"; if (reason === "file-session-changed") return ["Different Pocket file — not saved","Pocket is now using a different file. Your editor changes were not applied."]; if (reason === "node-revision-changed") return ["Item changed elsewhere — not saved","This item changed after the editor was opened. Your changes were not applied."]; if (reason === "popup-session-changed") return ["Earlier Pocket window — not saved","This editor no longer belongs to the current Pocket window."]; if (reason === "external-file-changed") return ["Pocket changed elsewhere — not saved","This Pocket changed elsewhere. Your changes are still here."]; return [result && result.status || "Save not completed", result && result.message || "Pocket did not complete the truth-file save. Your editor changes are still here."]; }
     function finishSuccessfulSave(closeAfter, label) { setDirty(false); setSaveState(label || "saved", "saved"); if (closeAfter) { allowedToClose = true; if (completeOwnedClose()) return true; window.setTimeout(function () { window.close(); }, 80); } else cancelPendingOpen(); return true; }
     function handleSaveResult(result, closeAfter, generation) { result = result || {}; adoptAcceptedResult(result); if (result.ok && result.exported) { if (editGeneration !== generation) { setDirty(true); setSaveState("earlier changes saved — newer edits remain", "saved"); return false; } return finishSuccessfulSave(closeAfter,"saved"); } if (result.ok && result.reason === "unchanged") { if (editGeneration !== generation) { setDirty(true); return false; } return finishSuccessfulSave(closeAfter,"no changes"); } var failure = failureDetails(result); setDirty(true); setSaveState(failure[0],"failed"); alert(failure[1]); return false; }
     function settleSaveResult(result, closeAfter, generation) { var queuedClose = closeAfterSaveGeneration === generation && editGeneration === generation; saveInFlight = false; saveGeneration = null; closeAfterSaveGeneration = null; return handleSaveResult(result, closeAfter || queuedClose, generation); }
-    function save(closeAfter) { if (readOnly || saveInFlight) return false; hideUnsavedDialog(); if (!hasCompleteSaveContext()) { handleSaveResult({ok:false,reason:"missing-source-identity"},closeAfter,editGeneration); return false; } setSaveState("saving…",""); saveInFlight = true; var generation = editGeneration; saveGeneration = generation; var outgoing = buildPayload(); try { var target = openerPopoutWindow(); if (target && typeof target.applyAndSaveFromOwnedPopup === "function") { Promise.resolve(target.applyAndSaveFromOwnedPopup(ownerToken,popupToken,outgoing,window)).then(function (result) { settleSaveResult(result,closeAfter,generation); }, function (error) { saveInFlight=false; saveGeneration=null; closeAfterSaveGeneration=null; console.error(error); setDirty(true); setSaveState("Truth-file write failed — not saved","failed"); }); return true; } } catch (error) { console.error(error); } saveInFlight=false; saveGeneration=null; closeAfterSaveGeneration=null; handleSaveResult({ok:false,reason:"popup-session-changed"},closeAfter,generation); return false; }
+    function save(closeAfter) { if (readOnly || saveInFlight || (paper && !paperActive)) return false; hideUnsavedDialog(); if (!hasCompleteSaveContext()) { handleSaveResult({ok:false,reason:"missing-source-identity"},closeAfter,editGeneration); return false; } setSaveState("saving…",""); saveInFlight = true; var generation = editGeneration; saveGeneration = generation; var outgoing = buildPayload(); try { var target = openerPopoutWindow(); if (target && typeof target.applyAndSaveFromOwnedPopup === "function") { Promise.resolve(target.applyAndSaveFromOwnedPopup(ownerToken,popupToken,outgoing,window)).then(function (result) { settleSaveResult(result,closeAfter,generation); }, function (error) { saveInFlight=false; saveGeneration=null; closeAfterSaveGeneration=null; console.error(error); setDirty(true); setSaveState("Truth-file write failed — not saved","failed"); }); return true; } } catch (error) { console.error(error); } saveInFlight=false; saveGeneration=null; closeAfterSaveGeneration=null; handleSaveResult({ok:false,reason:"popup-session-changed"},closeAfter,generation); return false; }
     function closeSafely() { if (readOnly || !dirty) { allowedToClose=true; window.close(); return; } if (saveInFlight && saveGeneration === editGeneration) { closeAfterSaveGeneration = saveGeneration; return; } showUnsavedDialog(); }
 
     if (!paper) seedPresentationIndex();
     if (paper) {
       paper.value = typeof payload.text === "string" ? payload.text : (payload.body || "");
-      paper.addEventListener("input", markMutation);
+      paper.addEventListener("input", function(){ if(paperActive)markMutation(); });
       paper.addEventListener("keydown", function(ev) {
-        if (ev.isComposing || ev.keyCode === 229 || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+        if (!paperActive || ev.isComposing || ev.keyCode === 229 || ev.metaKey || ev.ctrlKey || ev.altKey) return;
         if (ev.key === "F6") { ev.preventDefault(); saveBtn.focus(); return; }
         if (ev.key !== "Tab") return;
         ev.preventDefault();
@@ -567,7 +592,7 @@
           if(!inserted)setSaveState("Indent unavailable in this browser","");
         }
       });
-      requestAnimationFrame(function(){ if(paper.isConnected && unsavedDialog.hidden){paper.focus({preventScroll:true});paper.setSelectionRange(paper.value.length,paper.value.length);} });
+
     }
 
     if (typeof environment.probe === "function") { environment.probe(Object.freeze({ parse: content.parseLines, serialise: content.serialiseLines, smartContinuation: content.smartContinuation, hasChildren: content.hasChildren, subtreeEnd: content.subtreeEnd, buildText: buildText, indentBranch: indentBranch, moveBranch: moveBranch, toggleBranch: toggleBranch, removeEmptyLine: removeEmptyLine, moveBranchBefore: moveBranchBefore, insertAfter: insertAfter, ingestPlainTextPaste: ingestPlainTextPaste, rebuildProjectionForRecovery: rebuildProjectionForRecovery, lines: function(){ return JSON.parse(JSON.stringify(lines)); }, collapsed: function(){ return Array.from(collapsed); } })); return true; }
@@ -607,6 +632,7 @@
     document.addEventListener("keydown",function(ev){if(handleUnsavedDialogKeydown(ev))return;if((ev.metaKey||ev.ctrlKey)&&(ev.key==="s"||ev.key==="S")){ev.preventDefault();save(false);return;} if(ev.key==="Escape"){ev.preventDefault();closeSafely();}});
     if(typeof window.addEventListener==="function")window.addEventListener("beforeunload",function(ev){if(readOnly||!dirty||allowedToClose)return;ev.preventDefault();ev.returnValue="";});
     applyReadOnlyState();
+    if (paper) paperReady = true;
     return true;
   }
   function initialPayloadFromDocument() { if (!global.document || typeof global.document.getElementById !== "function") return null; var carrier=global.document.getElementById("pocketNodePopoutPayload"); if(!carrier||carrier.tagName!=="TEXTAREA")return null; try{var value=JSON.parse(carrier.value);return value&&typeof value==="object"&&!Array.isArray(value)?value:null;}catch(_error){return null;} }

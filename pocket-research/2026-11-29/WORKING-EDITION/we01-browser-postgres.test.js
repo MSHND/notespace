@@ -1166,6 +1166,23 @@ async function readPaperCanon(page,pocket) {
   },pocket);
 }
 
+async function paperOpeningObservation(popup,phase){
+  let observation;
+  try{
+    observation=await popup.evaluate(()=>{
+      const field=document.getElementById("paperText"),active=document.activeElement;
+      return {state:["loading","interactive","complete"].includes(document.readyState)?document.readyState:"other",
+        active:active===field&&field?"paper":active===document.body?"body":active?.id==="titleInput"?"title":active?.id==="saveBtn"||active?.id==="saveCloseBtn"?"save":"other",
+        runtime:Boolean(window.PocketNodePopoutRuntime),session:Boolean(window.PocketNodePopoutSession),
+        activation:typeof window.PocketNodePopoutSession?.activatePaper==="function",
+        writable:!!field&&!field.readOnly,save:document.getElementById("saveBtn")?.disabled===false,
+        focused:document.hasFocus(),opener:!!window.opener&&!window.opener.closed};
+    });
+  }catch(_error){observation={state:"other",active:"other",runtime:false,session:false,activation:false,writable:false,save:false,focused:false,opener:false};}
+  console.log("PAPER_OPEN phase="+phase+" state="+observation.state+" active="+observation.active+
+    " runtime="+observation.runtime+" session="+observation.session+" activation="+observation.activation+
+    " writable="+observation.writable+" save="+observation.save+" focused="+observation.focused+" opener="+observation.opener);
+}
 async function runPaperWitness(browser,origin,client,prf,sql,pocket,root,child,before){
   const page=client.page;
   await page.locator("#search").fill("");
@@ -1174,11 +1191,18 @@ async function runPaperWitness(browser,origin,client,prf,sql,pocket,root,child,b
   await row.getByRole("button",{name:"Open Paper",exact:true}).click();
   const popup=await popupPromise;
   const field=popup.getByRole("textbox",{name:"Paper",exact:true});
-  await field.waitFor({state:"visible"});
-  await popup.waitForFunction(()=>document.activeElement?.id==="paperText");
+  try{
+    await field.waitFor({state:"visible"});
+    // Same initial-focus predicate, not a test-driven click or focus.
+    await popup.waitForFunction(()=>document.activeElement?.id==="paperText",null,{polling:100,timeout:30000});
+    assert.equal(await field.isEditable(),true);
+    assert.equal(await popup.getByRole("button",{name:"save",exact:true}).isEnabled(),true);
+  }finally{await paperOpeningObservation(popup,"first");}
   assert.equal(await field.inputValue(),"");
   assert.equal(await popup.locator("#titleInput").isVisible(),false);
-  await field.pressSequentially("First paragraph.");
+  // Send keys to the active document, rather than a locator that focuses itself.
+  await popup.keyboard.type("First paragraph.");
+  assert.equal(await field.inputValue(),"First paragraph.");
   await field.press("Enter");
   await field.pressSequentially("Second paragraph.");
   await field.press("Tab");
@@ -1232,7 +1256,11 @@ async function runPaperWitness(browser,origin,client,prf,sql,pocket,root,child,b
   await fresh.page.locator('.row[data-node-id='+JSON.stringify(root)+']').getByRole("button",{name:"Open Paper",exact:true}).click();
   const reopened=await reopenedPromise;
   const text=reopened.getByRole("textbox",{name:"Paper",exact:true});
-  await text.waitFor({state:"visible"});
+  try{
+    await text.waitFor({state:"visible"});
+    await reopened.waitForFunction(()=>document.activeElement?.id==="paperText",null,{polling:100,timeout:30000});
+    assert.equal(await text.isEditable(),true);
+  }finally{await paperOpeningObservation(reopened,"reopen");}
   assert.equal(await text.inputValue(),expected);
   await text.press("Control+End");
   await text.press("Enter");
