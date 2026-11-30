@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   paper-fictional:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/development/paper-first-20261130' && github.event.head_commit.message == 'POCKET-PAPER-FIND-RESUME-RUN-1'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/development/paper-first-20261130' && github.event.head_commit.message == 'POCKET-PAPER-FIND-RESUME-FOCUS-RUN-1'
     name: Pocket Paper fictional
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -57,7 +57,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$WE01_SHA"
-          case "$(git log -1 --format=%B)" in POCKET-PAPER-FIND-RESUME-RUN-1) ;; *) exit 1 ;; esac
+          case "$(git log -1 --format=%B)" in POCKET-PAPER-FIND-RESUME-FOCUS-RUN-1) ;; *) exit 1 ;; esac
           test "$(git rev-parse --is-shallow-repository)" = false
           test -z "$(git status --porcelain)"
           case "$(node --version)" in v24.*) ;; *) exit 1 ;; esac
@@ -165,6 +165,7 @@ jobs:
           grep -E '^# PAPER_INTEGRATED phase=(first|reopen) mounted=(true|false) active=(true|false) writable=(true|false) ready=(true|false) focused=(true|false)$' "$tap" | head -2 || true
           grep -E '^# PAPER_STRUCTURE node=(true|false) unit=(true|false) advanced=(true|false) content=(true|false) parent=(true|false) child=(true|false)$' "$tap" | head -1 || true
           grep -E '^# PAPER_FILTER_FOCUS search=(true|false) treeWrap=(true|false) row=(true|false) paper=(true|false) open=(true|false)$' "$tap" | head -1 || true
+          grep -E '^# PAPER_RESUME_FOCUS origin=(true|false) search=(true|false) treeWrap=(true|false) row=(true|false) body=(true|false) paper=(true|false) open=(true|false) query=(true|false) source=(true|false)$' "$tap" | head -1 || true
           printf 'WE01_WITNESS=%s exit=%s\n' "$WE01_WITNESS" "$status"
           test "$status" = 0
           test "$(grep -Ec "^ok [0-9]+ - $label.*$" "$tap")" = 1

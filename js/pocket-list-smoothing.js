@@ -112,10 +112,13 @@
   };
 
   global.focusRowByNodeId = function focusRowByNodeId(nodeId, options = {}) {
+    // This later override must honour the same Paper ownership as the base function.
+    if (window.PocketNodePopoutEditor?.isIntegratedPaperOpen?.() === true) return;
     const id = safeClean(nodeId, 80);
     if (!id || !(el.treeRoot instanceof HTMLElement)) return;
     requestAnimationFrame(() => {
-      if (state.inlineEdit.id || window.PocketSyncUi?.isDialogOpen?.() === true) return;
+      if (state.inlineEdit.id || window.PocketSyncUi?.isDialogOpen?.() === true
+          || window.PocketNodePopoutEditor?.isIntegratedPaperOpen?.() === true) return;
       const row = findRow(id);
       if (!(row instanceof HTMLElement)) return;
       row.focus({ preventScroll: true });

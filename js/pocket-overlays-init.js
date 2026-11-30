@@ -577,6 +577,10 @@ function handleWindowFocusToTree() {
   if (typeof window.isPocketDeviceChangesDecisionOpen === "function"
       && window.isPocketDeviceChangesDecisionOpen()) return;
   if (isDetailsEditorOpen()) return;
+  // Paper's explicit return to Filter must survive incidental window focus.
+  const paperFilterOwnsFocus = () => typeof workingEditionPaperPreview === "function"
+    && workingEditionPaperPreview() && document.activeElement === el.search;
+  if (paperFilterOwnsFocus()) return;
   // When the popout/browser regains focus after the user has scrolled,
   // do not pull the list back to the previously selected row.
   // The next actual click/keyboard action will choose where focus belongs.
@@ -587,6 +591,7 @@ function handleWindowFocusToTree() {
       return;
     }
     if (state.inlineEdit.id || window.PocketSyncUi?.isDialogOpen?.() === true) return;
+    if (paperFilterOwnsFocus()) return;
     const currentPickerOwner = window.PocketNativeFilePickerActivity;
     if (currentPickerOwner
         && typeof currentPickerOwner.isActive === "function"

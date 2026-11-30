@@ -1623,12 +1623,30 @@ async function runFindResumePaper(browser,origin,client,prf,sql,pocket,before,ex
   const field=surface.getByRole("textbox",{name:"Paper",exact:true});
   const search=page.locator("#search");
   const pagesBefore=client.context.pages().length;
+  const sourceIdentity=await page.evaluate(()=>capturePocketEditorSourceIdentity());
+  let filterOrigin=false;
   const focusSearch=async()=>{
+    try {
     await surface.waitFor({state:"hidden",timeout:45000});
     await page.waitForFunction(()=>document.activeElement?.id==="search");
     await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
     assert.equal(await page.evaluate(()=>document.activeElement?.id==="search"),true);
     assert.equal(await search.inputValue(),query);
+    } catch (error) {
+      const observation=await page.evaluate(({sourceIdentity,query})=>{
+        const active=document.activeElement;
+        return {search:active?.id==="search",treeWrap:active?.id==="treeWrap",
+          row:!!active?.closest(".row"),body:active===document.body,
+          paper:!!active?.closest("#pocketIntegratedPaper"),
+          open:window.PocketNodePopoutEditor?.isIntegratedPaperOpen?.()===true,
+          query:document.getElementById("search")?.value===query,
+          source:isPocketEditorSourceIdentityCurrent(sourceIdentity)&&canShowPocketTree()};
+      },{sourceIdentity,query});
+      console.log("PAPER_RESUME_FOCUS origin="+filterOrigin+" search="+observation.search+
+        " treeWrap="+observation.treeWrap+" row="+observation.row+" body="+observation.body+
+        " paper="+observation.paper+" open="+observation.open+" query="+observation.query+" source="+observation.source);
+      throw error;
+    }
   };
   const openResult=async(expected)=>{
     await row.getByRole("button",{name:"Open Paper",exact:true}).click();
@@ -1636,6 +1654,8 @@ async function runFindResumePaper(browser,origin,client,prf,sql,pocket,before,ex
     assert.equal(await field.inputValue(),expected);
     assert.equal(await surface.evaluate(node=>node.matches(":modal")),true);
     assert.equal(client.context.pages().length,pagesBefore);
+    filterOrigin=(await surface.getByRole("button",{name:"save & close",exact:true}).getAttribute("title"))==="Save and return to Filter";
+    assert.equal(filterOrigin,true);
   };
   const noChangeStart=client.responses.length;
   await openResult(original.text);
@@ -1701,6 +1721,44 @@ async function runFindResumePaper(browser,origin,client,prf,sql,pocket,before,ex
   await fresh.page.waitForFunction(()=>document.activeElement?.id==="search");
   assert.deepEqual(await readPaperCanon(fresh.page,pocket),after);
   assert.equal(fresh.responses.slice(freshOffset).filter(x=>x.route===ROUTES.compareAndSetShadowHead).length,0);
+  assert.equal(await fresh.page.evaluate(()=>hasPocketUnsavedChanges()),false);
+  // Deterministic debounce race: capture an unfiltered button, then dispatch a
+  // real input event and activate that still-mounted button in the same task.
+  // No test-side focus, persistence calls, or direct editor opening.
+  const other=after.nodes.find(n=>n.id!==existingId&&n.label==="Music notes.");
+  assert.ok(other);
+  await fresh.page.locator("#search").fill("");
+  await fresh.page.locator('.row[data-node-id='+JSON.stringify(other.id)+']').getByRole("button",{name:"Open Paper",exact:true}).waitFor({state:"visible"});
+  const raceOffset=fresh.responses.length;
+  const raceClick=async(nextQuery)=>{
+    await fresh.page.evaluate(({id,nextQuery})=>{
+      const search=document.getElementById("search");
+      const row=Array.from(document.querySelectorAll(".row[data-node-id]")).find(r=>r.dataset.nodeId===id);
+      const button=row?.querySelector("[data-paper-open]");
+      if(!button||!button.isConnected||search.value!=="") throw Error("Expected mounted unfiltered result");
+      search.value=nextQuery;
+      search.dispatchEvent(new Event("input",{bubbles:true}));
+      if(!button.isConnected) throw Error("Debounce window not established");
+      button.click();
+    },{id:existingId,nextQuery});
+  };
+  await raceClick("fictional rhythms");
+  assert.equal(await freshSurface.isVisible(),false);
+  assert.equal(await fresh.page.locator('.row[data-node-id='+JSON.stringify(existingId)+']').getByRole("button",{name:"Open Paper",exact:true}).count(),0);
+  await fresh.page.locator("#search").fill("");
+  await fresh.page.locator('.row[data-node-id='+JSON.stringify(existingId)+']').getByRole("button",{name:"Open Paper",exact:true}).waitFor({state:"visible"});
+  await raceClick(query);
+  await fresh.page.waitForFunction(()=>document.activeElement?.id==="paperText");
+  assert.equal(await freshField.inputValue(),expected);
+  assert.equal(await freshSurface.getByRole("button",{name:"save & close",exact:true}).getAttribute("title"),"Save and return to Filter");
+  await fresh.page.keyboard.press("Escape");
+  await freshSurface.waitFor({state:"hidden"});
+  await fresh.page.waitForFunction(()=>document.activeElement?.id==="search");
+  await fresh.page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+  assert.equal(await fresh.page.evaluate(()=>document.activeElement?.id==="search"),true);
+  assert.equal(await fresh.page.locator("#search").inputValue(),query);
+  assert.deepEqual(await readPaperCanon(fresh.page,pocket),after);
+  assert.equal(fresh.responses.slice(raceOffset).filter(x=>x.route===ROUTES.compareAndSetShadowHead).length,0);
   assert.equal(await fresh.page.evaluate(()=>hasPocketUnsavedChanges()),false);
 }
 

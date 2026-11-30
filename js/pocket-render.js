@@ -529,13 +529,26 @@ function renderTree(options = {}) {
             run();
           });
           actions.appendChild(button);
+          return button;
         };
         action("Open Paper", () => {
+          // A typed query is live before its debounced render. Settle that render
+          // and resolve the exact current actionable row, not the old closure.
+          window.settlePocketPendingFilterRender?.({ preserveScroll: false });
+          const currentRow = typeof getMountedMainRowForNodeId === "function"
+            ? getMountedMainRowForNodeId(node.id) : null;
+          if (!(currentRow instanceof HTMLElement) || !currentRow.isConnected
+              || !el.treeRoot.contains(currentRow)
+              || !currentRow.querySelector("[data-paper-open]")) {
+            setStatus("This thought is no longer in the current results.", "warn");
+            return;
+          }
+          const returnToFilter = filterWordRuns(cleanText(el.search.value, 120)).length > 0;
           // Integrated presentation; the existing canonical editor checks source and revision.
-          if (!window.PocketNodePopoutEditor?.open(node.id, { paperMode: true, returnToFilter: filtering })) {
+          if (!window.PocketNodePopoutEditor?.open(node.id, { paperMode: true, returnToFilter })) {
             setStatus("Paper could not open this thought. Your existing editor remains available.", "warn");
           }
-        });
+        }).setAttribute("data-paper-open", "");
         action("Edit thought", () => {
           // Use the ordinary guarded rename command, not a second editor.
           state.selectedId = node.id;

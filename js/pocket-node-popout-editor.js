@@ -652,9 +652,11 @@
       s.dirty = false;
       s.draft = "";
       s.field.value = "";
-      integratedPaper = null;
+      // Native dialog closing restores its invoker's focus. Keep Paper ownership
+      // until that handoff is finished, then apply the authorised destination.
       dialog.close();
       dialog.remove();
+      integratedPaper = null;
       if (paperAuthorityCurrent(s.payload)) {
         if (destination === "filter") {
           doc.getElementById("search")?.focus({preventScroll:true});
