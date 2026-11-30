@@ -659,9 +659,11 @@ function repairVisibleSelectionAfterRender(options = {}) {
 function focusRowByNodeId(nodeId, options = {}) {
   // Paper owns navigation until it explicitly closes; do not enqueue stale Tree focus.
   if (window.PocketNodePopoutEditor?.isIntegratedPaperOpen?.() === true) return;
+  const paperFocusGeneration = window.PocketNodePopoutEditor?.getPaperFocusGeneration?.();
   const id = cleanText(nodeId, 80);
   if (!id || !(el.treeRoot instanceof HTMLElement)) return;
   requestAnimationFrame(() => {
+    if (paperFocusGeneration !== window.PocketNodePopoutEditor?.getPaperFocusGeneration?.()) return;
     if (state.inlineEdit.id || window.PocketSyncUi?.isDialogOpen?.() === true
         || window.PocketNodePopoutEditor?.isIntegratedPaperOpen?.() === true) return;
     const escaped = typeof CSS?.escape === "function" ? CSS.escape(id) : id.replace(/"/g, '\\"');
@@ -676,8 +678,10 @@ function focusRowByNodeId(nodeId, options = {}) {
 function refocusTreeNavigation(preferredNodeId = "") {
   // Paper owns navigation until it explicitly closes; do not enqueue stale Tree focus.
   if (window.PocketNodePopoutEditor?.isIntegratedPaperOpen?.() === true) return;
+  const paperFocusGeneration = window.PocketNodePopoutEditor?.getPaperFocusGeneration?.();
   const id = cleanText(preferredNodeId, 80) || cleanText(state.selectedId, 80);
   requestAnimationFrame(() => {
+    if (paperFocusGeneration !== window.PocketNodePopoutEditor?.getPaperFocusGeneration?.()) return;
     // A newer editor may have opened since navigation was scheduled.
     if (state.inlineEdit.id || window.PocketSyncUi?.isDialogOpen?.() === true
         || window.PocketNodePopoutEditor?.isIntegratedPaperOpen?.() === true) return;
@@ -706,7 +710,9 @@ function refocusTreeNavigation(preferredNodeId = "") {
 function restoreTreeNavigation(selectedId = state.selectedId) {
   // Paper owns navigation until it explicitly closes; do not enqueue stale Tree focus.
   if (window.PocketNodePopoutEditor?.isIntegratedPaperOpen?.() === true) return;
+  const paperFocusGeneration = window.PocketNodePopoutEditor?.getPaperFocusGeneration?.();
   requestAnimationFrame(() => {
+    if (paperFocusGeneration !== window.PocketNodePopoutEditor?.getPaperFocusGeneration?.()) return;
     if (state.inlineEdit.id || window.PocketSyncUi?.isDialogOpen?.() === true
         || window.PocketNodePopoutEditor?.isIntegratedPaperOpen?.() === true) return;
     if (el.treeWrap instanceof HTMLElement) {

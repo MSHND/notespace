@@ -448,6 +448,9 @@
   // Paper uses the already-loaded Main document, canonical node model and
   // guarded applyAndSave below. No child window or additional script delivery.
   let integratedPaper = null;
+  // Presentation-only generation: deferred Tree focus must not cross Paper ownership.
+  let paperFocusGeneration = 0;
+  function getPaperFocusGeneration() { return paperFocusGeneration; }
   function isIntegratedPaperOpen() { return integratedPaper !== null; }
   function hasIntegratedPaperDraft() {
     const s = integratedPaper;
@@ -657,6 +660,7 @@
       dialog.close();
       dialog.remove();
       integratedPaper = null;
+      paperFocusGeneration += 1;
       if (paperAuthorityCurrent(s.payload)) {
         if (destination === "filter") {
           doc.getElementById("search")?.focus({preventScroll:true});
@@ -812,6 +816,7 @@
       if (!s.busy && (!s.appliedPending || s.invalid)) finishClose(closeDestination);
     });
     cancel.addEventListener("click", () => { closeDestination = defaultCloseDestination; hideDecision(); });
+    paperFocusGeneration += 1;
     integratedPaper = s;
     try {
       doc.body.appendChild(dialog);
@@ -823,6 +828,7 @@
       return true;
     } catch (_error) {
       integratedPaper = null;
+      paperFocusGeneration += 1;
       field.value = "";
       dialog.remove();
       return false;
@@ -836,5 +842,5 @@
   });
 
   global.PocketNodePopoutEditor = Object.freeze({ open: open, apply: apply, applyAndSave: applyAndSave,
-    openBlankPaper, isIntegratedPaperOpen, hasIntegratedPaperDraft, refreshIntegratedPaperAuthority });
+    openBlankPaper, isIntegratedPaperOpen, hasIntegratedPaperDraft, refreshIntegratedPaperAuthority, getPaperFocusGeneration });
 })(window);

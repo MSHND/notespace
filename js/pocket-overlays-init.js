@@ -581,6 +581,7 @@ function handleWindowFocusToTree() {
   const paperFilterOwnsFocus = () => typeof workingEditionPaperPreview === "function"
     && workingEditionPaperPreview() && document.activeElement === el.search;
   if (paperFilterOwnsFocus()) return;
+  const paperFocusGeneration = window.PocketNodePopoutEditor?.getPaperFocusGeneration?.();
   // When the popout/browser regains focus after the user has scrolled,
   // do not pull the list back to the previously selected row.
   // The next actual click/keyboard action will choose where focus belongs.
@@ -591,7 +592,7 @@ function handleWindowFocusToTree() {
       return;
     }
     if (state.inlineEdit.id || window.PocketSyncUi?.isDialogOpen?.() === true) return;
-    if (paperFilterOwnsFocus()) return;
+    if (paperFilterOwnsFocus() || paperFocusGeneration !== window.PocketNodePopoutEditor?.getPaperFocusGeneration?.()) return;
     const currentPickerOwner = window.PocketNativeFilePickerActivity;
     if (currentPickerOwner
         && typeof currentPickerOwner.isActive === "function"

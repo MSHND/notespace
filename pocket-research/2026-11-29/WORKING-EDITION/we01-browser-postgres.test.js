@@ -1753,9 +1753,32 @@ async function runFindResumePaper(browser,origin,client,prf,sql,pocket,before,ex
   assert.equal(await freshSurface.getByRole("button",{name:"save & close",exact:true}).getAttribute("title"),"Save and return to Filter");
   await fresh.page.keyboard.press("Escape");
   await freshSurface.waitFor({state:"hidden"});
+  try {
   await fresh.page.waitForFunction(()=>document.activeElement?.id==="search");
   await fresh.page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
   assert.equal(await fresh.page.evaluate(()=>document.activeElement?.id==="search"),true);
+  } catch (error) {
+    const observation=await fresh.page.evaluate(query=>{
+      const active=document.activeElement;
+      return {search:active?.id==="search",treeWrap:active?.id==="treeWrap",
+        row:!!active?.closest(".row"),body:active===document.body,
+        paper:!!active?.closest("#pocketIntegratedPaper"),
+        open:window.PocketNodePopoutEditor?.isIntegratedPaperOpen?.()===true,
+        query:document.getElementById("search")?.value===query};
+    },query);
+    console.log("PAPER_RACE_FOCUS search="+observation.search+" treeWrap="+observation.treeWrap+
+      " row="+observation.row+" body="+observation.body+" paper="+observation.paper+
+      " open="+observation.open+" query="+observation.query);
+    throw error;
+  }
+  assert.equal(await fresh.page.locator("#search").inputValue(),query);
+  assert.deepEqual(await readPaperCanon(fresh.page,pocket),after);
+  assert.equal(fresh.responses.slice(raceOffset).filter(x=>x.route===ROUTES.compareAndSetShadowHead).length,0);
+  assert.equal(await fresh.page.evaluate(()=>hasPocketUnsavedChanges()),false);
+  // Fresh explicit Tree navigation must still work after the Paper handoff.
+  await fresh.page.keyboard.press("Tab");
+  await fresh.page.waitForFunction(()=>document.activeElement?.id==="treeWrap");
+  assert.equal(await fresh.page.evaluate(()=>document.activeElement?.id==="treeWrap"),true);
   assert.equal(await fresh.page.locator("#search").inputValue(),query);
   assert.deepEqual(await readPaperCanon(fresh.page,pocket),after);
   assert.equal(fresh.responses.slice(raceOffset).filter(x=>x.route===ROUTES.compareAndSetShadowHead).length,0);
