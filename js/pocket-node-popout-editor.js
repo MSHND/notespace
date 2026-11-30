@@ -31,7 +31,7 @@
     return global.PocketNodePopoutTarget;
   }
 
-  function open(input) {
+  function open(input, options = {}) {
     if (typeof global.requirePocketFileForChanges === "function" && !global.requirePocketFileForChanges()) return false;
     const node = popoutTarget().get(input);
     if (!node) {
@@ -41,6 +41,14 @@
     }
 
     const payload = popoutModel().buildPayload(node);
+    if (options.paperMode === true) {
+      // Avoid silently projecting older dual/outline data into a new editor.
+      if (payload.readOnly || !["v2", "details"].includes(payload.contentKind)) {
+        if (typeof setStatus === "function") setStatus("This item needs its existing editor.", "warn");
+        return false;
+      }
+      payload.paperMode = true;
+    }
     if (!popoutWindow().open(payload)) return false;
     console.info("[node popout editor] opened");
     return true;

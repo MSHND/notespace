@@ -526,6 +526,10 @@ function renderTree(options = {}) {
           });
           actions.appendChild(button);
         };
+        action("Open Paper", () => {
+          // Presentation only. The existing owned editor checks source and revision.
+          window.PocketNodePopoutEditor?.open(node.id, { paperMode: true });
+        });
         action("Edit thought", () => {
           // Use the ordinary guarded rename command, not a second editor.
           state.selectedId = node.id;

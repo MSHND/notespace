@@ -20,6 +20,8 @@
     var dirty = false, editGeneration = 0, allowedToClose = false, saveInFlight = false, saveGeneration = null, closeAfterSaveGeneration = null;
     var titleInput = document.getElementById("titleInput");
     var pane = document.getElementById("outlinePane");
+    var paper = payload.paperMode === true && !readOnly ? document.getElementById("paperText") : null;
+    if (payload.paperMode === true && !readOnly && !paper) return false;
     var saveState = document.getElementById("saveState");
     var saveBtn = document.getElementById("saveBtn");
     var saveCloseBtn = document.getElementById("saveCloseBtn");
@@ -53,7 +55,7 @@
       }
       return false;
     }
-    function buildText() { return content.serialiseLines(lines); }
+    function buildText() { return paper ? paper.value : content.serialiseLines(lines); }
     function setSaveState(text, kind) { saveState.textContent = text || ""; saveState.className = "status" + (kind ? " " + kind : ""); }
     function setDirty(next) { if (readOnly) next = false; dirty = !!next; document.body?.classList?.toggle?.("isDirty", dirty); if (dirty) setSaveState("", ""); }
     function markMutation() { if (readOnly) return false; editGeneration += 1; closeAfterSaveGeneration = null; setDirty(true); return true; }
@@ -483,7 +485,7 @@
     function completeOwnedClose() { var target = openerPopoutWindow(); try { return !!(target && typeof target.completeCloseFromOwnedPopup === "function" && target.completeCloseFromOwnedPopup(ownerToken, popupToken, window)); } catch (_error) { return false; } }
     function cancelPendingOpen() { var target = openerPopoutWindow(); try { target?.cancelPendingOpen?.(ownerToken, popupToken, window); } catch (_error) {} }
     function hideUnsavedDialog() { unsavedDialog.hidden = true; }
-    function focusEditor() { if (returnFocus && typeof returnFocus.focus === "function") returnFocus.focus({ preventScroll: true }); else focusLine(selectedId); returnFocus = null; }
+    function focusEditor() { if (returnFocus && typeof returnFocus.focus === "function") returnFocus.focus({ preventScroll: true }); else if (paper) paper.focus({preventScroll:true}); else focusLine(selectedId); returnFocus = null; }
     function keepEditing() { cancelPendingOpen(); hideUnsavedDialog(); focusEditor(); }
     function showUnsavedDialog() { if (readOnly) return false; returnFocus = document.activeElement; unsavedDialog.hidden = false; unsavedSaveBtn.focus({ preventScroll: true }); return true; }
     function dialogActions() { return [unsavedSaveBtn,unsavedDiscardBtn,unsavedCancelBtn].filter(function(button){return button&&button.disabled!==true&&button.hidden!==true;}); }
@@ -519,7 +521,54 @@
     function save(closeAfter) { if (readOnly || saveInFlight) return false; hideUnsavedDialog(); if (!hasCompleteSaveContext()) { handleSaveResult({ok:false,reason:"missing-source-identity"},closeAfter,editGeneration); return false; } setSaveState("saving…",""); saveInFlight = true; var generation = editGeneration; saveGeneration = generation; var outgoing = buildPayload(); try { var target = openerPopoutWindow(); if (target && typeof target.applyAndSaveFromOwnedPopup === "function") { Promise.resolve(target.applyAndSaveFromOwnedPopup(ownerToken,popupToken,outgoing,window)).then(function (result) { settleSaveResult(result,closeAfter,generation); }, function (error) { saveInFlight=false; saveGeneration=null; closeAfterSaveGeneration=null; console.error(error); setDirty(true); setSaveState("Truth-file write failed — not saved","failed"); }); return true; } } catch (error) { console.error(error); } saveInFlight=false; saveGeneration=null; closeAfterSaveGeneration=null; handleSaveResult({ok:false,reason:"popup-session-changed"},closeAfter,generation); return false; }
     function closeSafely() { if (readOnly || !dirty) { allowedToClose=true; window.close(); return; } if (saveInFlight && saveGeneration === editGeneration) { closeAfterSaveGeneration = saveGeneration; return; } showUnsavedDialog(); }
 
-    seedPresentationIndex();
+    if (!paper) seedPresentationIndex();
+    if (paper) {
+      paper.value = typeof payload.text === "string" ? payload.text : (payload.body || "");
+      paper.addEventListener("input", markMutation);
+      paper.addEventListener("keydown", function(ev) {
+        if (ev.isComposing || ev.keyCode === 229 || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+        if (ev.key === "F6") { ev.preventDefault(); saveBtn.focus(); return; }
+        if (ev.key !== "Tab") return;
+        ev.preventDefault();
+        // Change complete selected paragraphs in one native undoable text edit.
+        // Never fall back to an assignment that discards browser undo history.
+        var value=paper.value, start=paper.selectionStart, end=paper.selectionEnd;
+        var first=start===0?0:value.lastIndexOf("\n",start-1)+1;
+        var last=end>start && value[end-1]==="\n"?end-1:end;
+        var boundary=value.indexOf("\n",last);
+        if(boundary<0)boundary=value.length;
+        var block=value.slice(first,boundary), originals=block.split("\n");
+        var edits=originals.map(function(line) {
+          if(ev.shiftKey) return -(line.match(/^ {1,2}/)?.[0].length || 0);
+          return (line.match(/^ */)?.[0].length || 0) <= 14 ? 2 : 0;
+        });
+        var replacement=originals.map(function(line,i){
+          return edits[i]>0?"  "+line:edits[i]<0?line.slice(-edits[i]):line;
+        }).join("\n");
+        if(replacement===block)return;
+        function remap(offset) {
+          var pos=first, delta=0;
+          for(var i=0;i<originals.length;i++){
+            var length=originals[i].length, change=edits[i];
+            if(offset<=pos+length) return pos+delta+Math.max(0,offset-pos+change);
+            pos+=length+1; delta+=change;
+          }
+          return offset+delta;
+        }
+        var nextStart=remap(start), nextEnd=remap(end);
+        paper.setSelectionRange(first,boundary);
+        var generation=editGeneration, inserted=false;
+        try { inserted=document.execCommand("insertText",false,replacement); } catch(_error) {}
+        if(paper.value!==value){
+          if(editGeneration===generation)markMutation();
+          paper.setSelectionRange(nextStart,nextEnd);
+        }else{
+          paper.setSelectionRange(start,end);
+          if(!inserted)setSaveState("Indent unavailable in this browser","");
+        }
+      });
+      requestAnimationFrame(function(){ if(paper.isConnected && unsavedDialog.hidden){paper.focus({preventScroll:true});paper.setSelectionRange(paper.value.length,paper.value.length);} });
+    }
 
     if (typeof environment.probe === "function") { environment.probe(Object.freeze({ parse: content.parseLines, serialise: content.serialiseLines, smartContinuation: content.smartContinuation, hasChildren: content.hasChildren, subtreeEnd: content.subtreeEnd, buildText: buildText, indentBranch: indentBranch, moveBranch: moveBranch, toggleBranch: toggleBranch, removeEmptyLine: removeEmptyLine, moveBranchBefore: moveBranchBefore, insertAfter: insertAfter, ingestPlainTextPaste: ingestPlainTextPaste, rebuildProjectionForRecovery: rebuildProjectionForRecovery, lines: function(){ return JSON.parse(JSON.stringify(lines)); }, collapsed: function(){ return Array.from(collapsed); } })); return true; }
 

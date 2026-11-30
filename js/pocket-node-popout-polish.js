@@ -53,6 +53,7 @@
   }
 
   function focusOpeningSurface(doc, payload) {
+    if (payload?.paperMode === true) return false;
     const target = openingFocusTarget(payload);
     if (target === "none") return false;
     if (target === "title") {

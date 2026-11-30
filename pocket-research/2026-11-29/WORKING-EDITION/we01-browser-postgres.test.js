@@ -1012,7 +1012,7 @@ function hostedWitnessConfig(){
     &&db.username==="pocket_we01_witness"&&!!db.password);
   return {origin,commit,policyId,accessSecret,db};
 }
-async function runWritingWitness(t,hosted){
+async function runWritingWitness(t,hosted,paper=false){
   const db=hosted?.db||new URL(process.env.POCKET_SYNC_DATABASE_URL);
   if(!hosted) assert.ok(["localhost","127.0.0.1"].includes(db.hostname)&&db.pathname==="/pocket_we01_research");
   const sql=new Pool({connectionString:db.href,...(hosted?{options:"-c default_transaction_read_only=on"}:{})});
@@ -1142,7 +1142,108 @@ async function runWritingWitness(t,hosted){
   assert.deepEqual(await readRestrictedCanon(aFresh.page,pocket),canonB);
   await we01Filter(aFresh.page,"elec ema",root);
   assert.equal((await readRestrictedCanon(aFresh.page,pocket)).nodes.find(x=>x.id===root).label,"Email electrician.");
+  if(paper)await runPaperWitness(browser,origin,aFresh,prf,sql,pocket,root,child,canonB);
 }
+
+async function readPaperCanon(page,pocket) {
+  // Independent accepted-content read, not the Save controller's cached state.
+  return page.evaluate(async (id) => {
+    await PocketSyncDeviceStore.open();
+    const record = await PocketSyncDeviceStore.readPocket(id);
+    const bundle = await PocketSyncCrypto.openMasterKeyBundle(record.deviceEnvelope.record,
+      record.deviceWrappingKey,record.deviceEnvelope.context,[],{semanticAuthority:true});
+    const transport = PocketSyncRemoteClient.createBrowserJsonTransport({serviceRoot:"/pocket-sync/v1"});
+    const service = PocketSyncRemoteClient.createObjectHeadService({transport});
+    const opened = await PocketStarlingRemoteOpenShadow.createRemoteOpener({
+      objectHeadService:service,operationIdFactory:()=>crypto.randomUUID()
+    }).openRemote({masterKey:bundle.masterKey,context:{syncedPocketId:id},semanticAuthority:bundle.semanticAuthority});
+    if (opened.outcome !== "opened") throw new Error("Independent Canon open failed");
+    const result = await PocketStarlingMaterializeShadow.materializeAccepted(opened.session);
+    const value = result.document?.dataExtras?.[PocketStarlingLogicalEditShadow.WE01_CANON_KEY];
+    if (!result.ok || !PocketStarlingLogicalEditShadow.validEditionMetadata(value,id))
+      throw new Error("Canonical provenance missing");
+    return {head:opened.head,metadata:value,nodes:result.document.nodes.map(node=>({id:node.id,parentId:node.parentId,label:node.label,text:PocketNodeContent.readNode(node).text}))};
+  },pocket);
+}
+
+async function runPaperWitness(browser,origin,client,prf,sql,pocket,root,child,before){
+  const page=client.page;
+  await page.locator("#search").fill("");
+  const row=page.locator('.row[data-node-id='+JSON.stringify(root)+']');
+  const popupPromise=page.waitForEvent("popup");
+  await row.getByRole("button",{name:"Open Paper",exact:true}).click();
+  const popup=await popupPromise;
+  const field=popup.getByRole("textbox",{name:"Paper",exact:true});
+  await field.waitFor({state:"visible"});
+  await popup.waitForFunction(()=>document.activeElement?.id==="paperText");
+  assert.equal(await field.inputValue(),"");
+  assert.equal(await popup.locator("#titleInput").isVisible(),false);
+  await field.pressSequentially("First paragraph.");
+  await field.press("Enter");
+  await field.pressSequentially("Second paragraph.");
+  await field.press("Tab");
+  assert.equal(await field.inputValue(),"First paragraph.\n  Second paragraph.");
+  await field.press("Shift+Tab");
+  assert.equal(await field.inputValue(),"First paragraph.\nSecond paragraph.");
+  await field.press("Control+z");
+  assert.equal(await field.inputValue(),"First paragraph.\n  Second paragraph.");
+  await field.press("Control+Shift+z");
+  assert.equal(await field.inputValue(),"First paragraph.\nSecond paragraph.");
+  await field.press("Home");
+  await field.press("Shift+End");
+  // Native selected-text copying/pasting within the same isolated popup.
+  await popup.bringToFront();
+  await field.press("Control+c");
+  await field.press("Control+End");
+  await field.press("Enter");
+  await field.press("Control+v");
+  assert.equal(await field.inputValue(),"First paragraph.\nSecond paragraph.\nSecond paragraph.");
+  await field.press("Control+z");
+  assert.equal(await field.inputValue(),"First paragraph.\nSecond paragraph.\n");
+  await field.press("Control+Shift+z");
+  const expected="First paragraph.\nSecond paragraph.\nSecond paragraph.";
+  assert.equal(await field.inputValue(),expected);
+  const start=client.responses.length;
+  await popup.getByRole("button",{name:"save",exact:true}).click();
+  await popup.locator("#saveState.saved").waitFor({state:"visible",timeout:45000});
+  assert.equal(await popup.locator("#saveState").textContent(),"saved");
+  assert.equal(await page.evaluate(()=>hasPocketUnsavedChanges()),false);
+  const settlements=client.responses.slice(start).filter(x=>x.route===ROUTES.compareAndSetShadowHead&&x.response.request().postDataJSON().workingEdition==="settle");
+  assert.equal(settlements.length,1);
+  assert.equal(settlements[0].response.status(),200);
+  const head=await observeRestrictedReceipt(sql,pocket,settlements[0].response.request().postDataJSON());
+  assert.equal(head.revision,before.head.revision+1);
+  const after=await readPaperCanon(page,pocket);
+  assert.deepEqual(after.head,head);
+  assert.equal(after.nodes.find(x=>x.id===root).text,expected);
+  assert.equal(after.nodes.find(x=>x.id===root).label,"Email electrician.");
+  assert.equal(after.metadata.units.find(x=>x.nodeId===root).unitId,before.metadata.units.find(x=>x.nodeId===root).unitId);
+  assert.notEqual(after.metadata.units.find(x=>x.nodeId===root).versionId,before.metadata.units.find(x=>x.nodeId===root).versionId);
+  assert.deepEqual(after.metadata.units.find(x=>x.nodeId===child),before.metadata.units.find(x=>x.nodeId===child));
+  const closed=popup.waitForEvent("close");
+  await popup.getByRole("button",{name:"Close editor",exact:true}).click();
+  await closed;
+  const fresh=await openBrowser(browser,origin,false,true,null);
+  assert.equal((await fresh.context.cookies(origin)).length,0);
+  assert.equal(await deviceId(fresh.page,pocket),null);
+  await we01VisibleOpen(fresh,client,prf);
+  assert.deepEqual(await readPaperCanon(fresh.page,pocket),after);
+  const reopenedPromise=fresh.page.waitForEvent("popup");
+  await fresh.page.locator('.row[data-node-id='+JSON.stringify(root)+']').getByRole("button",{name:"Open Paper",exact:true}).click();
+  const reopened=await reopenedPromise;
+  const text=reopened.getByRole("textbox",{name:"Paper",exact:true});
+  await text.waitFor({state:"visible"});
+  assert.equal(await text.inputValue(),expected);
+  await text.press("Control+End");
+  await text.press("Enter");
+  await text.pressSequentially("Continue writing.");
+  assert.equal(await text.inputValue(),expected+"\nContinue writing.");
+  await reopened.getByRole("button",{name:"Close editor",exact:true}).click();
+  await reopened.getByRole("dialog",{name:"Unsaved changes"}).waitFor({state:"visible"});
+  await reopened.getByRole("button",{name:"Exit without saving",exact:true}).click();
+  assert.deepEqual(await readPaperCanon(fresh.page,pocket),after);
+}
+test("Pocket Paper: native document editing and protected persistent reopen",{timeout:330000},t=>runWritingWitness(t,null,true));
 
 test("WE01 hosted policy: isolated configuration and native atomic enrolment",{timeout:60000},async t=>{
   const {createProductionServerConfig}=require("../../../sync-service/pocket-sync-server-config.js");
