@@ -104,6 +104,7 @@ async function openBrowser(browser, origin, nativeAckFault = false, paperPreview
     assert.equal(new URL(page.url()).hash, "#we01-fictional");
     assert.equal(await page.evaluate(() => location.search === "" && workingEditionPaperPreview() === true), true);
     assert.equal(await page.evaluate(() => canShowPocketTree()), false);
+    assert.equal(await page.locator("#pocketIntegratedPaper").count(),0);
     console.log("WE01_WRITING_ENTRY closed-preview-ready");
   }
   assert.equal(await page.evaluate(() => Boolean(window.isSecureContext
@@ -846,6 +847,32 @@ async function observeSetup(page){
     +" fixture="+v.fixture+" dialog="+v.dialog+" busy="+v.busy+" focused="+v.focused);
   return v;
 }
+// Verify the actual default surface before deliberately returning to Tree for
+// all earlier witness assertions. No scripted opening or focus of Paper.
+async function verifyPrimaryLanding(client){
+  const page=client.page;
+  const surface=page.getByRole("dialog",{name:"Paper writing surface",exact:true});
+  const field=surface.getByRole("textbox",{name:"Paper",exact:true});
+  await surface.waitFor({state:"visible"});
+  await page.waitForFunction(()=>document.activeElement?.id==="paperText"&&document.hasFocus(),null,{timeout:30000});
+  assert.equal(await field.inputValue(),"");
+  assert.equal(await field.isEditable(),true);
+  assert.equal(await surface.evaluate(node=>node.matches(":modal")),true);
+  assert.equal(await surface.getByRole("button",{name:"Filter",exact:true}).isEnabled(),true);
+  assert.equal(await surface.getByRole("button",{name:"Close editor",exact:true}).isEnabled(),true);
+  assert.equal(await page.evaluate(()=>canShowPocketTree()&&canModifyPocket()),true);
+  assert.equal(await page.evaluate(()=>PocketSyncUi.isDialogOpen()),false);
+  const before=await contents(page),offset=client.responses.length,pages=client.context.pages().length;
+  await surface.getByRole("button",{name:"Close editor",exact:true}).click();
+  await surface.waitFor({state:"hidden"});
+  assert.deepEqual(await contents(page),before);
+  assert.equal(client.responses.slice(offset).filter(x=>x.route===ROUTES.compareAndSetShadowHead).length,0);
+  assert.equal(await page.evaluate(()=>hasPocketUnsavedChanges()),false);
+  assert.equal(client.context.pages().length,pages);
+  // Ordinary rendering must not reopen Paper after the explicit Tree choice.
+  if(before.length) await page.locator("#search").fill("");
+  assert.equal(await surface.count(),0);
+}
 async function we01VisibleCreate(client) {
   const {page,responses}=client;
   const start=responses.length;
@@ -912,8 +939,10 @@ async function we01VisibleCreate(client) {
     };
     await observePaper("adopted");
     try {
-      await paper.waitFor({state:"visible"});
       await page.locator(".vaultDialogOverlay:has(#syncSetupTitle)").waitFor({state:"hidden"});
+      await verifyPrimaryLanding(client);
+      await paper.waitFor({state:"visible"});
+      // The old empty-Tree entry remains focused after choosing Tree.
       const ready=await observePaper("ready");
       assert.deepEqual(ready,{gate:true,shell:true,preview:true,blank:true,mounted:true,visible:true,focused:true,dialog:false});
     } catch(error) {
@@ -962,8 +991,9 @@ async function we01VisibleOpen(reader,writer,prf){
     // Wait for the actual Sync dialog action, not any hidden vault button.
     await reader.page.locator(".vaultDialogOverlay:has(#syncSetupTitle)")
       .getByRole("button",{name:"Open synced Pocket",exact:true}).click();
-    await reader.page.locator(".we01PaperPreview .row[data-node-id]").first().waitFor({state:"visible"});
     await reader.page.locator(".vaultDialogOverlay:has(#syncSetupTitle)").waitFor({state:"hidden"});
+    await verifyPrimaryLanding(reader);
+    await reader.page.locator(".we01PaperPreview .row[data-node-id]").first().waitFor({state:"visible"});
   }finally{
     await reader.page.evaluate(()=>window.__we01RestoreGet?.()).catch(()=>{});
   }
@@ -1489,6 +1519,82 @@ async function runContinuousPaperCapture(browser,origin,client,prf,sql,pocket,ba
   await we01Filter(reopened.page,"fictional herbs",first.id);
   await we01Filter(reopened.page,"fictional rhythms",second.id);
   assert.equal(await reopened.page.getByRole("button",{name:"Write on Paper",exact:true}).count(),1);
+  await runPrimaryFilterTransition(browser,origin,reopened,prf,sql,pocket,second.accepted,first.id);
+}
+
+async function runPrimaryFilterTransition(browser,origin,client,prf,sql,pocket,before,existingId){
+  const page=client.page;
+  const entry=page.getByRole("button",{name:"Write on Paper",exact:true});
+  const surface=page.getByRole("dialog",{name:"Paper writing surface",exact:true});
+  const field=surface.getByRole("textbox",{name:"Paper",exact:true});
+  const filter=surface.getByRole("button",{name:"Filter",exact:true});
+  const search=page.locator("#search");
+  await search.fill("");
+  const initialLocal=await contents(page),start=client.responses.length;
+  await entry.click();
+  await page.waitForFunction(()=>document.activeElement?.id==="paperText");
+  assert.equal(await field.inputValue(),"");
+  await filter.click();
+  await surface.waitFor({state:"hidden"});
+  await page.waitForFunction(()=>document.activeElement?.id==="search");
+  await we01Filter(page,"fictional herbs",existingId);
+  await search.fill("");
+  assert.deepEqual(await contents(page),initialLocal);
+
+  await entry.click();
+  await page.waitForFunction(()=>document.activeElement?.id==="paperText");
+  await page.keyboard.type("Private fictional transition draft.");
+  await filter.click();
+  const decision=surface.getByRole("dialog",{name:"Unsaved changes",exact:true});
+  await decision.waitFor({state:"visible"});
+  assert.equal(await decision.getByRole("button",{name:"Save & close",exact:true}).isEnabled(),true);
+  await decision.getByRole("button",{name:"Go back to editing",exact:true}).click();
+  await page.waitForFunction(()=>document.activeElement?.id==="paperText");
+  assert.equal(await field.inputValue(),"Private fictional transition draft.");
+  assert.deepEqual(await contents(page),initialLocal);
+  await filter.click();
+  await decision.getByRole("button",{name:"Exit without saving",exact:true}).click();
+  await surface.waitFor({state:"hidden"});
+  await page.waitForFunction(()=>document.activeElement?.id==="search");
+  assert.deepEqual(await readPaperCanon(page,pocket),before);
+  assert.equal(client.responses.slice(start).filter(x=>x.route===ROUTES.compareAndSetShadowHead).length,0);
+  assert.equal(await page.evaluate(()=>hasPocketUnsavedChanges()),false);
+
+  await entry.click();
+  await page.waitForFunction(()=>document.activeElement?.id==="paperText");
+  await page.keyboard.type("Workspace notes.");
+  await field.press("Enter");
+  await field.pressSequentially("Fictional transition saved.");
+  const body="Workspace notes.\nFictional transition saved.";
+  assert.equal(await field.inputValue(),body);
+  const offset=client.responses.length;
+  await filter.click();
+  await decision.waitFor({state:"visible"});
+  await decision.getByRole("button",{name:"Save & close",exact:true}).click();
+  await surface.waitFor({state:"hidden",timeout:45000});
+  await page.waitForFunction(()=>document.activeElement?.id==="search");
+  const settlements=client.responses.slice(offset).filter(x=>x.route===ROUTES.compareAndSetShadowHead&&x.response.request().postDataJSON().workingEdition==="settle");
+  assert.equal(settlements.length,1);
+  assert.equal(settlements[0].response.status(),200);
+  const head=await observeRestrictedReceipt(sql,pocket,settlements[0].response.request().postDataJSON());
+  assert.equal(head.revision,before.head.revision+1);
+  const after=await readPaperCanon(page,pocket);
+  assert.deepEqual(after.head,head);
+  assert.equal(after.nodes.length,before.nodes.length+1);
+  assert.equal(after.metadata.units.length,before.metadata.units.length+1);
+  for(const node of before.nodes) assert.deepEqual(after.nodes.find(x=>x.id===node.id),node);
+  for(const unit of before.metadata.units) assert.deepEqual(after.metadata.units.find(x=>x.nodeId===unit.nodeId),unit);
+  const added=after.nodes.find(x=>!before.nodes.some(n=>n.id===x.id));
+  assert.ok(added);
+  assert.deepEqual(added,{id:added.id,parentId:"root",label:"Workspace notes.",text:body});
+  assert.equal(await page.evaluate(()=>hasPocketUnsavedChanges()),false);
+  await we01Filter(page,"transition saved",added.id);
+  const fresh=await openBrowser(browser,origin,false,true,null);
+  assert.equal((await fresh.context.cookies(origin)).length,0);
+  assert.equal(await deviceId(fresh.page,pocket),null);
+  await we01VisibleOpen(fresh,client,prf);
+  assert.deepEqual(await readPaperCanon(fresh.page,pocket),after);
+  await we01Filter(fresh.page,"transition saved",added.id);
 }
 test("Pocket Paper: native document editing and protected persistent reopen",{timeout:330000},t=>runWritingWitness(t,null,true));
 

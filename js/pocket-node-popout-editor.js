@@ -591,6 +591,9 @@
     const close = button(bar, "Tree");
     close.setAttribute("aria-label", "Close editor");
     close.title = "Return to Tree";
+    const filter = button(bar, "Filter");
+    filter.title = "Find a thought in Pocket";
+    let closeDestination = "tree";
     const desk = make("div", normal, "paperDesk");
     const field = make("textarea", desk, "paperSheet");
     field.id = "paperText";
@@ -642,7 +645,7 @@
       normal.hidden = false;
       (s.invalid ? close : field).focus({preventScroll:true});
     };
-    function finishClose() {
+    function finishClose(destination = "tree") {
       if (!owns() || s.busy) return false;
       s.dirty = false;
       s.draft = "";
@@ -651,7 +654,9 @@
       dialog.close();
       dialog.remove();
       if (paperAuthorityCurrent(s.payload)) {
-        if (s.payload.id && typeof focusRowByNodeId === "function") {
+        if (destination === "filter") {
+          doc.getElementById("search")?.focus({preventScroll:true});
+        } else if (s.payload.id && typeof focusRowByNodeId === "function") {
           focusRowByNodeId(s.payload.id, { instant: true });
         } else {
           doc.querySelector("#treeRoot .we01NewPaper .emptyStateAction, #treeRoot .we01BlankPaper .emptyStateAction")?.focus({preventScroll:true});
@@ -659,11 +664,12 @@
       }
       return true;
     }
-    function requestClose() {
+    function requestClose(destination = "tree") {
       if (!owns() || s.busy) return;
       refreshIntegratedPaperAuthority();
+      closeDestination = destination === "filter" ? "filter" : "tree";
       if (s.dirty || s.appliedPending) showDecision();
-      else finishClose();
+      else finishClose(closeDestination);
     }
     // Only a settled or clean document may give way to another draft.
     function startNextPaper() {
@@ -682,7 +688,7 @@
       if (s.invalid) return;
       if (!s.dirty && !s.appliedPending) {
         hideDecision();
-        if (closeAfter) finishClose();
+        if (closeAfter) finishClose(closeDestination);
         else if (nextAfter && !s.creating) {
           if (!startNextPaper() && owns()) setStatusText("no changes — fresh Paper unavailable");
         } else setStatusText("no changes");
@@ -692,7 +698,7 @@
       s.busy = true;
       s.draft = field.value;
       field.readOnly = true;
-      save.disabled = saveClose.disabled = saveNew.disabled = close.disabled = true;
+      save.disabled = saveClose.disabled = saveNew.disabled = close.disabled = filter.disabled = true;
       setStatusText("saving…");
       let result;
       try {
@@ -713,7 +719,7 @@
         if (Number.isSafeInteger(identity.fileSessionId)) Object.assign(s.payload, sourceIdentityFromPayload(identity));
       }
       refreshIntegratedPaperAuthority();
-      close.disabled = false;
+      close.disabled = filter.disabled = false;
       if (s.invalid) return;
       field.readOnly = false;
       save.disabled = saveClose.disabled = saveNew.disabled = false;
@@ -721,7 +727,7 @@
         s.dirty = false;
         s.appliedPending = false;
         setStatusText(result.exported ? "saved" : "no changes", result.exported ? "saved" : "");
-        if (closeAfter) finishClose();
+        if (closeAfter) finishClose(closeDestination);
         else if (nextAfter) {
           if (!startNextPaper() && owns()) {
             setStatusText(result.exported ? "saved — fresh Paper unavailable" : "no changes — fresh Paper unavailable", result.exported ? "saved" : "");
@@ -781,7 +787,7 @@
       }
       if (ev.key==="Escape") {
         ev.preventDefault(); ev.stopPropagation();
-        if (!decision.hidden) hideDecision(); else requestClose();
+        if (!decision.hidden) { closeDestination = "tree"; hideDecision(); } else requestClose();
         return;
       }
       if (!decision.hidden && ["ArrowUp","ArrowDown"].includes(ev.key)) {
@@ -793,14 +799,15 @@
     });
     dialog.addEventListener("cancel", ev => { ev.preventDefault(); requestClose(); });
     save.addEventListener("click", () => void savePaper(false));
-    saveClose.addEventListener("click", () => void savePaper(true));
+    saveClose.addEventListener("click", () => { closeDestination = "tree"; void savePaper(true); });
     saveNew.addEventListener("click", () => void savePaper(false, true));
-    close.addEventListener("click", requestClose);
+    close.addEventListener("click", () => requestClose("tree"));
+    filter.addEventListener("click", () => requestClose("filter"));
     decisionSave.addEventListener("click", () => void savePaper(true));
     discard.addEventListener("click", () => {
-      if (!s.busy && (!s.appliedPending || s.invalid)) finishClose();
+      if (!s.busy && (!s.appliedPending || s.invalid)) finishClose(closeDestination);
     });
-    cancel.addEventListener("click", hideDecision);
+    cancel.addEventListener("click", () => { closeDestination = "tree"; hideDecision(); });
     integratedPaper = s;
     try {
       doc.body.appendChild(dialog);

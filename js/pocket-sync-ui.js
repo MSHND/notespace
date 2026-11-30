@@ -488,6 +488,15 @@
       }
       ownerlessAttention(setupFailureCopy(result));
     }
+    // Presentation only, invoked after successful authorised adoption/open.
+    // Never open Paper from a render, a pending attempt, or a denied result.
+    function openPrimaryPaperWorkspace() {
+      if (!fictionalPreview || busy || discovering || !overlay.hidden
+          || owner()?.ownerKind !== "synced" || global.canShowPocketTree?.() !== true
+          || global.canModifyPocket?.() !== true) return false;
+      try { return global.PocketNodePopoutEditor?.openBlankPaper?.() === true; }
+      catch (_error) { return false; }
+    }
     function handleOwnerlessContinueResult(result, activationId) {
       const sameActivation = validOwnerlessIdentifier(result?.activationId)
         && result.activationId === activationId;
@@ -504,7 +513,7 @@
         global.refreshMeta();
         global.renderTree();
         refresh();
-        if (global.canShowPocketTree?.() === true) {
+        if (global.canShowPocketTree?.() === true && !openPrimaryPaperWorkspace()) {
           const paper = document.querySelector("#treeRoot.we01PaperPreview .we01BlankPaper .emptyStateAction");
           if (paper instanceof global.HTMLElement) paper.focus({ preventScroll: true });
           else global.refocusTreeNavigation?.();
@@ -606,6 +615,7 @@
         overlay.hidden = true;
         continuation = null;
         refresh();
+        openPrimaryPaperWorkspace();
         return;
       }
       if (result?.reason === "local-activation-attention") {
