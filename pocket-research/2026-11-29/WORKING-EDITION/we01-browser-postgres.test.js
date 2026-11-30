@@ -1183,6 +1183,15 @@ async function paperOpeningObservation(popup,phase){
     " runtime="+observation.runtime+" session="+observation.session+" activation="+observation.activation+
     " writable="+observation.writable+" save="+observation.save+" focused="+observation.focused+" opener="+observation.opener);
 }
+async function paperDeliveryObservation(opener,phase){
+  const allowed=["none","shell","content","runtime","polish","ready","shell-error","asset-contract-failed","ownership-failed","activation-failed","content-error","runtime-error","polish-error","shell-timeout","content-timeout","runtime-timeout","polish-timeout"];
+  let stage="other";
+  try{
+    const value=await opener.evaluate(()=>window.PocketNodePopoutWindow?.getPaperStartupStatus?.());
+    if(allowed.includes(value)) stage=value;
+  }catch(_error){}
+  console.log("PAPER_STARTUP phase="+phase+" delivery="+stage);
+}
 async function runPaperWitness(browser,origin,client,prf,sql,pocket,root,child,before){
   const page=client.page;
   await page.locator("#search").fill("");
@@ -1197,7 +1206,8 @@ async function runPaperWitness(browser,origin,client,prf,sql,pocket,root,child,b
     await popup.waitForFunction(()=>document.activeElement?.id==="paperText",null,{polling:100,timeout:30000});
     assert.equal(await field.isEditable(),true);
     assert.equal(await popup.getByRole("button",{name:"save",exact:true}).isEnabled(),true);
-  }finally{await paperOpeningObservation(popup,"first");}
+    assert.equal(await page.evaluate(()=>PocketNodePopoutWindow.getPaperStartupStatus()),"ready");
+  }finally{await paperDeliveryObservation(page,"first");await paperOpeningObservation(popup,"first");}
   assert.equal(await field.inputValue(),"");
   assert.equal(await popup.locator("#titleInput").isVisible(),false);
   // Send keys to the active document, rather than a locator that focuses itself.
@@ -1260,7 +1270,8 @@ async function runPaperWitness(browser,origin,client,prf,sql,pocket,root,child,b
     await text.waitFor({state:"visible"});
     await reopened.waitForFunction(()=>document.activeElement?.id==="paperText",null,{polling:100,timeout:30000});
     assert.equal(await text.isEditable(),true);
-  }finally{await paperOpeningObservation(reopened,"reopen");}
+    assert.equal(await fresh.page.evaluate(()=>PocketNodePopoutWindow.getPaperStartupStatus()),"ready");
+  }finally{await paperDeliveryObservation(fresh.page,"reopen");await paperOpeningObservation(reopened,"reopen");}
   assert.equal(await text.inputValue(),expected);
   await text.press("Control+End");
   await text.press("Enter");

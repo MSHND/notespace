@@ -5,6 +5,7 @@
   const ownerToken = randomToken("owner");
   const livePopups = new Set();
   let lastOpenedPopup = null;
+  let lastPaperStartup = "none";
 
   function randomToken(prefix) {
     let value = "";
@@ -35,7 +36,7 @@
     });
   }
 
-  function editorHtml(payload, helpers, popupToken) {
+  function editorHtml(payload, helpers, popupToken, deferPaperScripts) {
     helpers = helpers || {};
     if (!global.PocketNodePopoutTemplate || typeof global.PocketNodePopoutTemplate.render !== "function") {
       throw new Error("PocketNodePopoutTemplate is not loaded.");
@@ -47,7 +48,7 @@
       popupInstanceToken: popupToken
     };
     if (!global.PocketNodeContent) throw new Error("PocketNodeContent is not loaded.");
-    return global.PocketNodePopoutTemplate.render(runtimePayload, { htmlEscape: escape });
+    return global.PocketNodePopoutTemplate.render(runtimePayload, { htmlEscape: escape, deferPaperScripts: deferPaperScripts === true });
   }
 
   function setBlockedPopupStatus(helpers) {
@@ -156,6 +157,8 @@
   function unregisterPopup(record) {
     if (!record) return;
     removeStartupListener(record);
+    if (record.paperStartupTimer != null) global.clearTimeout(record.paperStartupTimer);
+    record.paperStartupTimer = null;
     livePopups.delete(record);
     if (lastOpenedPopup === record) {
       lastOpenedPopup = Array.from(livePopups).at(-1) || null;
@@ -291,6 +294,67 @@
     }
   }
 
+  // Paper uses the same canonical PE assets, but does not ask the parser of a
+  // dynamically written about:blank document to block on external scripts.
+  // Finish the shell, return to the opener event loop, then load the exact
+  // same-origin assets in order and explicitly confirm the owned session.
+  function startPaperStartup(record, doc, assets, helpers) {
+    let index = 0;
+    const stages = ["content", "runtime", "polish"];
+    function stillOwned() {
+      try {
+        return livePopups.has(record) && record.startupState === "pending"
+          && pendingPopupIsOwned(record) && record.window.document === doc;
+      } catch (_error) { return false; }
+    }
+    function fail(reason) {
+      if (!livePopups.has(record) || record.startupState !== "pending") return;
+      lastPaperStartup = reason;
+      if (stillOwned()) failPendingStartup(record, helpers);
+      else {
+        // Do not close a navigated or foreign window on a delayed callback.
+        unregisterPopup(record);
+        setIsolatedPopupFailureStatus(helpers);
+      }
+    }
+    function advance() {
+      if (!livePopups.has(record) || record.startupState !== "pending") return;
+      if (!stillOwned()) { fail("ownership-failed"); return; }
+      if (index === assets.length) {
+        global.clearTimeout(record.paperStartupTimer);
+        record.paperStartupTimer = null;
+        lastPaperStartup = "activation-failed";
+        if (confirmPendingStartup(record, helpers)) lastPaperStartup = "ready";
+        return;
+      }
+      const stage = stages[index];
+      lastPaperStartup = stage;
+      try {
+        const script = doc.createElement("script");
+        script.async = false;
+        script.onload = function () {
+          if (!stillOwned()) { fail("ownership-failed"); return; }
+          index += 1;
+          advance();
+        };
+        script.onerror = function () { fail(stage + "-error"); };
+        script.src = assets[index];
+        doc.head.appendChild(script);
+      } catch (_error) { fail(stage + "-error"); }
+    }
+    // Current contract has exactly content, runtime, polish. Refuse an
+    // unexpected dependency list instead of silently omitting an asset.
+    if (assets.length !== stages.length || !assets.every(function (asset) {
+      try { return new global.URL(asset).origin === global.location.origin; }
+      catch (_error) { return false; }
+    })) { fail("asset-contract-failed"); return; }
+    lastPaperStartup = "shell";
+    record.paperStartupTimer = global.setTimeout(function () {
+      fail((stages[index] || "shell") + "-timeout");
+    }, 20000);
+    global.setTimeout(advance, 0);
+  }
+
   function writeFreshPopup(record, payload, helpers) {
     if (!record || !livePopups.has(record) || !freshPopupIsOwned(record.window)) return false;
     try {
@@ -300,6 +364,21 @@
       closeFreshPopup(record);
       unregisterPopup(record);
       return false;
+    }
+    if (record.paperMode) {
+      lastPaperStartup = "shell";
+      try {
+        const doc = record.window.document;
+        const assets = global.PocketNodePopoutTemplate.paperScriptUrls();
+        doc.write(editorHtml(payload, helpers, record.popupToken, true));
+        doc.close();
+        startPaperStartup(record, doc, assets, helpers);
+        return true;
+      } catch (_error) {
+        lastPaperStartup = "shell-error";
+        failPendingStartup(record, helpers);
+        return false;
+      }
     }
     if (!beginPendingStartup(record, helpers)) {
       closeFreshPopup(record);
@@ -338,7 +417,8 @@
       nodeId: nodeIdFromPayload(payload),
       paperMode: payload?.paperMode === true && payload?.readOnly !== true,
       startupState: "pending",
-      startupListener: null
+      startupListener: null,
+      paperStartupTimer: null
     };
     livePopups.add(record);
     lastOpenedPopup = record;
@@ -419,6 +499,7 @@
     hasUnsavedChanges: function () {
       return hasUnsavedChanges();
     },
+    getPaperStartupStatus: function () { return lastPaperStartup; },
     getOwnerToken: function () {
       return ownerToken;
     },

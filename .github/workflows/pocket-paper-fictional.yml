@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   paper-fictional:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/development/paper-first-20261130' && github.event.head_commit.message == 'POCKET-PAPER-FICTIONAL-RUN-2'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/development/paper-first-20261130' && github.event.head_commit.message == 'POCKET-PAPER-FICTIONAL-RUN-3'
     name: Pocket Paper fictional
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -57,7 +57,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$WE01_SHA"
-          case "$(git log -1 --format=%B)" in POCKET-PAPER-FICTIONAL-RUN-2) ;; *) exit 1 ;; esac
+          case "$(git log -1 --format=%B)" in POCKET-PAPER-FICTIONAL-RUN-3) ;; *) exit 1 ;; esac
           test "$(git rev-parse --is-shallow-repository)" = false
           test -z "$(git status --porcelain)"
           case "$(node --version)" in v24.*) ;; *) exit 1 ;; esac
@@ -161,6 +161,7 @@ jobs:
           grep -E '^# WE01_EDITOR phase=(before-enter|failure) current=(true|false) mounted=(true|false) focused=(true|false) visible=(true|false) single=(true|false) dialog=(true|false)$' "$tap" | head -20 || true
           grep -E '^# WE01_PAPER phase=(adopted|ready|failure) gate=(true|false) shell=(true|false) preview=(true|false) blank=(true|false) mounted=(true|false) visible=(true|false) focused=(true|false) dialog=(true|false)$' "$tap" | head -3 || true
           grep -E '^# PAPER_OPEN phase=(first|reopen) state=(loading|interactive|complete|other) active=(paper|body|title|save|other) runtime=(true|false) session=(true|false) activation=(true|false) writable=(true|false) save=(true|false) focused=(true|false) opener=(true|false)$' "$tap" | head -2 || true
+          grep -E '^# PAPER_STARTUP phase=(first|reopen) delivery=(none|shell|content|runtime|polish|ready|shell-error|asset-contract-failed|ownership-failed|activation-failed|content-error|runtime-error|polish-error|shell-timeout|content-timeout|runtime-timeout|polish-timeout|other)$' "$tap" | head -2 || true
           printf 'WE01_WITNESS=%s exit=%s\n' "$WE01_WITNESS" "$status"
           test "$status" = 0
           test "$(grep -Ec "^ok [0-9]+ - $label.*$" "$tap")" = 1
