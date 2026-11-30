@@ -1,0 +1,13 @@
+databases:
+  - name: pocket-we01-fictional-db
+    databaseName: pocket_we01_hosted
+    user: pocket_we01_hosted_user
+    plan: 0.1c-256mb
+    region: singapore
+    postgresMajorVersion: "18"
+    diskSizeGB: 1
+    storageAutoscalingEnabled: false
+    ipAllowList: []
+    readReplicas: []
+    highAvailability:
+      enabled: false
