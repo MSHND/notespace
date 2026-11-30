@@ -1166,52 +1166,41 @@ async function readPaperCanon(page,pocket) {
   },pocket);
 }
 
-async function paperOpeningObservation(popup,phase){
-  let observation;
+async function paperIntegratedObservation(page,phase){
+  let observation={mounted:false,active:false,writable:false,ready:false,focused:false};
   try{
-    observation=await popup.evaluate(()=>{
-      const field=document.getElementById("paperText"),active=document.activeElement;
-      return {state:["loading","interactive","complete"].includes(document.readyState)?document.readyState:"other",
-        active:active===field&&field?"paper":active===document.body?"body":active?.id==="titleInput"?"title":active?.id==="saveBtn"||active?.id==="saveCloseBtn"?"save":"other",
-        runtime:Boolean(window.PocketNodePopoutRuntime),session:Boolean(window.PocketNodePopoutSession),
-        activation:typeof window.PocketNodePopoutSession?.activatePaper==="function",
-        writable:!!field&&!field.readOnly,save:document.getElementById("saveBtn")?.disabled===false,
-        focused:document.hasFocus(),opener:!!window.opener&&!window.opener.closed};
+    observation=await page.evaluate(()=>{
+      const surface=document.getElementById("pocketIntegratedPaper"),field=document.getElementById("paperText");
+      return {mounted:surface?.open===true,active:!!field&&document.activeElement===field,
+        writable:!!field&&!field.readOnly,ready:window.PocketNodePopoutEditor?.isIntegratedPaperOpen?.()===true,
+        focused:document.hasFocus()};
     });
-  }catch(_error){observation={state:"other",active:"other",runtime:false,session:false,activation:false,writable:false,save:false,focused:false,opener:false};}
-  console.log("PAPER_OPEN phase="+phase+" state="+observation.state+" active="+observation.active+
-    " runtime="+observation.runtime+" session="+observation.session+" activation="+observation.activation+
-    " writable="+observation.writable+" save="+observation.save+" focused="+observation.focused+" opener="+observation.opener);
-}
-async function paperDeliveryObservation(opener,phase){
-  const allowed=["none","shell","content","runtime","polish","ready","shell-error","asset-contract-failed","ownership-failed","activation-failed","content-error","runtime-error","polish-error","shell-timeout","content-timeout","runtime-timeout","polish-timeout"];
-  let stage="other";
-  try{
-    const value=await opener.evaluate(()=>window.PocketNodePopoutWindow?.getPaperStartupStatus?.());
-    if(allowed.includes(value)) stage=value;
   }catch(_error){}
-  console.log("PAPER_STARTUP phase="+phase+" delivery="+stage);
+  console.log("PAPER_INTEGRATED phase="+phase+" mounted="+observation.mounted+" active="+observation.active+
+    " writable="+observation.writable+" ready="+observation.ready+" focused="+observation.focused);
 }
 async function runPaperWitness(browser,origin,client,prf,sql,pocket,root,child,before){
   const page=client.page;
   await page.locator("#search").fill("");
   const row=page.locator('.row[data-node-id='+JSON.stringify(root)+']');
-  const popupPromise=page.waitForEvent("popup");
+  const pagesBefore=client.context.pages().length;
   await row.getByRole("button",{name:"Open Paper",exact:true}).click();
-  const popup=await popupPromise;
-  const field=popup.getByRole("textbox",{name:"Paper",exact:true});
+  const surface=page.getByRole("dialog",{name:"Paper writing surface",exact:true});
+  const field=surface.getByRole("textbox",{name:"Paper",exact:true});
   try{
     await field.waitFor({state:"visible"});
     // Same initial-focus predicate, not a test-driven click or focus.
-    await popup.waitForFunction(()=>document.activeElement?.id==="paperText",null,{polling:100,timeout:30000});
+    await page.waitForFunction(()=>document.activeElement?.id==="paperText",null,{polling:100,timeout:30000});
     assert.equal(await field.isEditable(),true);
-    assert.equal(await popup.getByRole("button",{name:"save",exact:true}).isEnabled(),true);
-    assert.equal(await page.evaluate(()=>PocketNodePopoutWindow.getPaperStartupStatus()),"ready");
-  }finally{await paperDeliveryObservation(page,"first");await paperOpeningObservation(popup,"first");}
+    assert.equal(await surface.getByRole("button",{name:"save",exact:true}).isEnabled(),true);
+    assert.equal(await page.evaluate(()=>PocketNodePopoutEditor.isIntegratedPaperOpen()),true);
+    assert.equal(await surface.evaluate(node=>node.matches(":modal")),true);
+    assert.equal(client.context.pages().length,pagesBefore);
+  }finally{await paperIntegratedObservation(page,"first");}
   assert.equal(await field.inputValue(),"");
-  assert.equal(await popup.locator("#titleInput").isVisible(),false);
+  assert.equal(await surface.locator("#titleInput").isVisible(),false);
   // Send keys to the active document, rather than a locator that focuses itself.
-  await popup.keyboard.type("First paragraph.");
+  await page.keyboard.type("First paragraph.");
   assert.equal(await field.inputValue(),"First paragraph.");
   await field.press("Enter");
   await field.pressSequentially("Second paragraph.");
@@ -1225,8 +1214,8 @@ async function runPaperWitness(browser,origin,client,prf,sql,pocket,root,child,b
   assert.equal(await field.inputValue(),"First paragraph.\nSecond paragraph.");
   await field.press("Home");
   await field.press("Shift+End");
-  // Native selected-text copying/pasting within the same isolated popup.
-  await popup.bringToFront();
+  // Native selected-text copying/pasting within the same Main document.
+  await page.bringToFront();
   await field.press("Control+c");
   await field.press("Control+End");
   await field.press("Enter");
@@ -1237,10 +1226,12 @@ async function runPaperWitness(browser,origin,client,prf,sql,pocket,root,child,b
   await field.press("Control+Shift+z");
   const expected="First paragraph.\nSecond paragraph.\nSecond paragraph.";
   assert.equal(await field.inputValue(),expected);
+  assert.equal(await page.evaluate(()=>PocketNodePopoutWindow.hasUnsavedChanges()),true);
   const start=client.responses.length;
-  await popup.getByRole("button",{name:"save",exact:true}).click();
-  await popup.locator("#saveState.saved").waitFor({state:"visible",timeout:45000});
-  assert.equal(await popup.locator("#saveState").textContent(),"saved");
+  await surface.getByRole("button",{name:"save",exact:true}).click();
+  await surface.locator("#paperSaveState.saved").waitFor({state:"visible",timeout:45000});
+  assert.equal(await surface.locator("#paperSaveState").textContent(),"saved");
+  assert.equal(await page.evaluate(()=>PocketNodePopoutWindow.hasUnsavedChanges()),false);
   assert.equal(await page.evaluate(()=>hasPocketUnsavedChanges()),false);
   const settlements=client.responses.slice(start).filter(x=>x.route===ROUTES.compareAndSetShadowHead&&x.response.request().postDataJSON().workingEdition==="settle");
   assert.equal(settlements.length,1);
@@ -1254,32 +1245,46 @@ async function runPaperWitness(browser,origin,client,prf,sql,pocket,root,child,b
   assert.equal(after.metadata.units.find(x=>x.nodeId===root).unitId,before.metadata.units.find(x=>x.nodeId===root).unitId);
   assert.notEqual(after.metadata.units.find(x=>x.nodeId===root).versionId,before.metadata.units.find(x=>x.nodeId===root).versionId);
   assert.deepEqual(after.metadata.units.find(x=>x.nodeId===child),before.metadata.units.find(x=>x.nodeId===child));
-  const closed=popup.waitForEvent("close");
-  await popup.getByRole("button",{name:"Close editor",exact:true}).click();
-  await closed;
+  await surface.getByRole("button",{name:"Close editor",exact:true}).click();
+  await surface.waitFor({state:"hidden"});
+  assert.equal(await page.evaluate(()=>PocketNodePopoutEditor.isIntegratedPaperOpen()),false);
+  assert.equal(client.context.pages().length,pagesBefore);
+  await row.getByRole("button",{name:"Open Paper",exact:true}).waitFor({state:"visible"});
   const fresh=await openBrowser(browser,origin,false,true,null);
   assert.equal((await fresh.context.cookies(origin)).length,0);
   assert.equal(await deviceId(fresh.page,pocket),null);
   await we01VisibleOpen(fresh,client,prf);
   assert.deepEqual(await readPaperCanon(fresh.page,pocket),after);
-  const reopenedPromise=fresh.page.waitForEvent("popup");
-  await fresh.page.locator('.row[data-node-id='+JSON.stringify(root)+']').getByRole("button",{name:"Open Paper",exact:true}).click();
-  const reopened=await reopenedPromise;
+  const freshPages=fresh.context.pages().length;
+  const freshRow=fresh.page.locator('.row[data-node-id='+JSON.stringify(root)+']');
+  await freshRow.getByRole("button",{name:"Open Paper",exact:true}).click();
+  const reopened=fresh.page.getByRole("dialog",{name:"Paper writing surface",exact:true});
   const text=reopened.getByRole("textbox",{name:"Paper",exact:true});
   try{
     await text.waitFor({state:"visible"});
-    await reopened.waitForFunction(()=>document.activeElement?.id==="paperText",null,{polling:100,timeout:30000});
+    await fresh.page.waitForFunction(()=>document.activeElement?.id==="paperText",null,{polling:100,timeout:30000});
     assert.equal(await text.isEditable(),true);
-    assert.equal(await fresh.page.evaluate(()=>PocketNodePopoutWindow.getPaperStartupStatus()),"ready");
-  }finally{await paperDeliveryObservation(fresh.page,"reopen");await paperOpeningObservation(reopened,"reopen");}
+    assert.equal(await fresh.page.evaluate(()=>PocketNodePopoutEditor.isIntegratedPaperOpen()),true);
+    assert.equal(await reopened.evaluate(node=>node.matches(":modal")),true);
+    assert.equal(fresh.context.pages().length,freshPages);
+  }finally{await paperIntegratedObservation(fresh.page,"reopen");}
   assert.equal(await text.inputValue(),expected);
   await text.press("Control+End");
   await text.press("Enter");
   await text.pressSequentially("Continue writing.");
   assert.equal(await text.inputValue(),expected+"\nContinue writing.");
+  assert.equal(await fresh.page.evaluate(()=>PocketNodePopoutWindow.hasUnsavedChanges()),true);
+  await reopened.getByRole("button",{name:"Close editor",exact:true}).click();
+  await reopened.getByRole("dialog",{name:"Unsaved changes"}).waitFor({state:"visible"});
+  await reopened.getByRole("button",{name:"Go back to editing",exact:true}).click();
+  assert.equal(await text.inputValue(),expected+"\nContinue writing.");
   await reopened.getByRole("button",{name:"Close editor",exact:true}).click();
   await reopened.getByRole("dialog",{name:"Unsaved changes"}).waitFor({state:"visible"});
   await reopened.getByRole("button",{name:"Exit without saving",exact:true}).click();
+  await reopened.waitFor({state:"hidden"});
+  assert.equal(await fresh.page.evaluate(()=>PocketNodePopoutWindow.hasUnsavedChanges()),false);
+  assert.equal(fresh.context.pages().length,freshPages);
+  await freshRow.getByRole("button",{name:"Open Paper",exact:true}).waitFor({state:"visible"});
   assert.deepEqual(await readPaperCanon(fresh.page,pocket),after);
 }
 test("Pocket Paper: native document editing and protected persistent reopen",{timeout:330000},t=>runWritingWitness(t,null,true));

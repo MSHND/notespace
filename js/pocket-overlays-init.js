@@ -565,6 +565,10 @@ function openSelectedItemDetailsFromControls() {
 }
 
 function handleWindowFocusToTree() {
+  if (window.PocketNodePopoutEditor?.isIntegratedPaperOpen?.() === true) {
+      window.PocketNodePopoutEditor.refreshIntegratedPaperAuthority();
+      return;
+    }
   if (state.inlineEdit.id || window.PocketSyncUi?.isDialogOpen?.() === true) return;
   const pickerOwner = window.PocketNativeFilePickerActivity;
   if (pickerOwner && typeof pickerOwner.isActive === "function" && pickerOwner.isActive()) return;
@@ -578,6 +582,10 @@ function handleWindowFocusToTree() {
   // The next actual click/keyboard action will choose where focus belongs.
   requestAnimationFrame(() => {
     // A newer editor or protected dialog may own focus now.
+    if (window.PocketNodePopoutEditor?.isIntegratedPaperOpen?.() === true) {
+      window.PocketNodePopoutEditor.refreshIntegratedPaperAuthority();
+      return;
+    }
     if (state.inlineEdit.id || window.PocketSyncUi?.isDialogOpen?.() === true) return;
     const currentPickerOwner = window.PocketNativeFilePickerActivity;
     if (currentPickerOwner
@@ -849,6 +857,10 @@ function bind() {
     triggerStatusAction(ev);
   });
   const handleGlobalShortcuts = (ev) => {
+    if (window.PocketNodePopoutEditor?.isIntegratedPaperOpen?.() === true) {
+      window.PocketNodePopoutEditor.refreshIntegratedPaperAuthority();
+      return;
+    }
     // Yield before any Main command, on both capture listeners.
     // Do not preventDefault: Sync owns Escape/Tab and normal browser keys.
     if (window.PocketSyncUi?.isDialogOpen?.() === true) return;

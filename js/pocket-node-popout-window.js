@@ -497,7 +497,7 @@
   global.PocketNodePopoutWindow = Object.freeze({
     open: open,
     hasUnsavedChanges: function () {
-      return hasUnsavedChanges();
+      return hasUnsavedChanges() || global.PocketNodePopoutEditor?.hasIntegratedPaperDraft?.() === true;
     },
     getPaperStartupStatus: function () { return lastPaperStartup; },
     getOwnerToken: function () {

@@ -32,6 +32,7 @@
   }
 
   function open(input, options = {}) {
+    if (integratedPaper) return false;
     if (typeof global.requirePocketFileForChanges === "function" && !global.requirePocketFileForChanges()) return false;
     const node = popoutTarget().get(input);
     if (!node) {
@@ -47,7 +48,7 @@
         if (typeof setStatus === "function") setStatus("This item needs its existing editor.", "warn");
         return false;
       }
-      payload.paperMode = true;
+      return openIntegratedPaper(payload);
     }
     if (!popoutWindow().open(payload)) return false;
     console.info("[node popout editor] opened");
@@ -443,5 +444,289 @@
     }
   }
 
-  global.PocketNodePopoutEditor = Object.freeze({ open: open, apply: apply, applyAndSave: applyAndSave });
+
+  // Paper uses the already-loaded Main document, canonical node model and
+  // guarded applyAndSave below. No child window or additional script delivery.
+  let integratedPaper = null;
+  function isIntegratedPaperOpen() { return integratedPaper !== null; }
+  function hasIntegratedPaperDraft() {
+    const s = integratedPaper;
+    return !!s && (s.dirty || s.busy || s.appliedPending);
+  }
+  function paperAuthorityCurrent(payload) {
+    try {
+      return typeof global.isPocketEditorSourceIdentityCurrent === "function"
+        && global.isPocketEditorSourceIdentityCurrent(sourceIdentityFromPayload(payload))
+        && typeof global.canShowPocketTree === "function" && global.canShowPocketTree();
+    } catch (_error) { return false; }
+  }
+  function refreshIntegratedPaperAuthority() {
+    const s = integratedPaper;
+    if (!s || s.invalid || paperAuthorityCurrent(s.payload)) return;
+    // A forced source replacement must not leave the former source visible.
+    // Preserve draft custody in memory only; no re-exposure or cross-source Save.
+    s.invalid = true;
+    s.field.value = "";
+    s.field.hidden = true;
+    s.field.readOnly = true;
+    s.label.textContent = "Paper";
+    s.label.removeAttribute("title");
+    s.save.disabled = true;
+    s.saveClose.disabled = true;
+    s.decisionSave.disabled = true;
+    s.discard.disabled = false;
+    s.warning.textContent = "This former-source draft is concealed. Exiting discards the private draft.";
+    s.status.className = "paperStatus failed";
+    s.status.textContent = "Pocket changed. This draft is concealed and cannot be saved here.";
+  }
+  function openIntegratedPaper(payload) {
+    if (integratedPaper || !paperAuthorityCurrent(payload) || validateSourceIdentity(payload)
+        || typeof workingEditionPaperPreview !== "function" || !workingEditionPaperPreview()
+        || typeof global.canModifyPocket !== "function" || !global.canModifyPocket()
+        || popoutWindow().hasUnsavedChanges()
+        || (typeof global.hasUnsavedDetailsEditorChanges === "function" && global.hasUnsavedDetailsEditorChanges())
+        || (typeof global.hasUnsavedInlineTitleDraft === "function" && global.hasUnsavedInlineTitleDraft())
+        || !payload.originalUpdatedAt || typeof payload.text !== "string") return false;
+
+    const doc = global.document;
+    const dialog = doc.createElement("dialog");
+    if (typeof dialog.showModal !== "function") return false;
+    dialog.id = "pocketIntegratedPaper";
+    dialog.className = "integratedPaper";
+    dialog.setAttribute("aria-label", "Paper writing surface");
+    const make = (tag, parent, className, label) => {
+      const element = doc.createElement(tag);
+      if (className) element.className = className;
+      if (label) element.textContent = label;
+      parent.appendChild(element);
+      return element;
+    };
+    const normal = make("section", dialog, "paperMain");
+    const bar = make("header", normal, "paperToolbar");
+    const label = make("span", bar, "paperThought", payload.title);
+    label.title = payload.path || payload.title;
+    const status = make("span", bar, "paperStatus");
+    status.id = "paperSaveState";
+    status.setAttribute("aria-live", "polite");
+    const button = (parent, text) => {
+      const btn = make("button", parent, "chip paperButton", text);
+      btn.type = "button";
+      return btn;
+    };
+    const save = button(bar, "save"), saveClose = button(bar, "save & close");
+    const close = button(bar, "Tree");
+    close.setAttribute("aria-label", "Close editor");
+    close.title = "Return to Tree";
+    const desk = make("div", normal, "paperDesk");
+    const field = make("textarea", desk, "paperSheet");
+    field.id = "paperText";
+    field.setAttribute("aria-label", "Paper");
+    field.setAttribute("spellcheck", "true");
+    field.setAttribute("placeholder", "Write here…");
+    field.autofocus = true;
+    field.value = payload.text;
+    field.readOnly = true;
+    save.disabled = saveClose.disabled = true;
+    const decision = make("section", dialog, "paperDecision");
+    decision.hidden = true;
+    decision.setAttribute("role", "dialog");
+    decision.setAttribute("aria-modal", "true");
+    decision.setAttribute("aria-label", "Unsaved changes");
+    const warning = make("p", decision, "", "There are unsaved changes.");
+    const decisionSave = button(decision, "Save & close");
+    const discard = button(decision, "Exit without saving");
+    const cancel = button(decision, "Go back to editing");
+    const s = { payload: { ...payload }, dialog, field, label, save, saveClose, status, warning, decisionSave, discard,
+      draft: payload.text, dirty: false, busy: false, invalid: false, appliedPending: false };
+    const owns = () => integratedPaper === s && dialog.isConnected && dialog.open;
+    const setStatusText = (message, kind = "") => {
+      status.className = "paperStatus" + (kind ? " " + kind : "");
+      status.textContent = message;
+    };
+    const setDirty = () => {
+      refreshIntegratedPaperAuthority();
+      if (!owns() || s.invalid || s.busy) return;
+      s.draft = field.value;
+      s.dirty = true;
+      setStatusText("");
+    };
+    const showDecision = () => {
+      if (!owns() || s.busy) return;
+      warning.textContent = s.invalid
+        ? "This former-source draft is concealed. Exiting discards the private draft."
+        : s.appliedPending
+          ? "Changes have already been applied locally, but persistent Save has not completed. Retry Save before closing."
+          : "There are unsaved changes.";
+      decisionSave.disabled = s.invalid;
+      discard.disabled = s.appliedPending && !s.invalid;
+      normal.hidden = true;
+      decision.hidden = false;
+      (s.invalid ? discard : decisionSave).focus({preventScroll:true});
+    };
+    const hideDecision = () => {
+      decision.hidden = true;
+      normal.hidden = false;
+      (s.invalid ? close : field).focus({preventScroll:true});
+    };
+    function finishClose() {
+      if (!owns() || s.busy) return false;
+      s.dirty = false;
+      s.draft = "";
+      s.field.value = "";
+      integratedPaper = null;
+      dialog.close();
+      dialog.remove();
+      if (paperAuthorityCurrent(s.payload) && typeof focusRowByNodeId === "function") {
+        focusRowByNodeId(s.payload.id, { instant: true });
+      }
+      return true;
+    }
+    function requestClose() {
+      if (!owns() || s.busy) return;
+      refreshIntegratedPaperAuthority();
+      if (s.dirty || s.appliedPending) showDecision();
+      else finishClose();
+    }
+    async function savePaper(closeAfter) {
+      if (!owns() || s.busy || s.invalid) return;
+      refreshIntegratedPaperAuthority();
+      if (s.invalid) return;
+      if (!s.dirty && !s.appliedPending) {
+        hideDecision();
+        if (closeAfter) finishClose();
+        else setStatusText("no changes");
+        return;
+      }
+      hideDecision();
+      s.busy = true;
+      s.draft = field.value;
+      field.readOnly = true;
+      save.disabled = saveClose.disabled = close.disabled = true;
+      setStatusText("saving…");
+      let result;
+      try {
+        result = await applyAndSave({
+          ...s.payload, text: s.draft, body: s.draft, updatedAt: new Date().toISOString()
+        }, { exportOptions: { downloadFallback: false } });
+      } catch (_error) { result = { ok: false, reason: "write-failed" }; }
+      if (!owns()) return;
+      s.busy = false;
+      if (result?.applied === true && typeof result.nodeUpdatedAt === "string") {
+        s.payload.originalUpdatedAt = result.nodeUpdatedAt;
+        s.payload.updatedAt = result.nodeUpdatedAt;
+      }
+      if (result?.applied === true && !(result.ok && result.exported)) s.appliedPending = true;
+      if (result?.ok && result.exported && result.sourceIdentity) {
+        const identity = result.sourceIdentity;
+        // Accept source transition only via the existing truthful Save result.
+        if (Number.isSafeInteger(identity.fileSessionId)) Object.assign(s.payload, sourceIdentityFromPayload(identity));
+      }
+      refreshIntegratedPaperAuthority();
+      close.disabled = false;
+      if (s.invalid) return;
+      field.readOnly = false;
+      save.disabled = saveClose.disabled = false;
+      if (result?.ok && (result.exported || result.reason === "unchanged")) {
+        s.dirty = false;
+        s.appliedPending = false;
+        setStatusText(result.exported ? "saved" : "no changes", result.exported ? "saved" : "");
+        if (closeAfter) finishClose();
+        else field.focus({preventScroll:true});
+      } else {
+        s.dirty = true;
+        setStatusText(result?.status || "Save not completed — changes retained", "failed");
+        field.focus({preventScroll:true});
+      }
+    }
+
+    field.addEventListener("input", setDirty);
+    field.addEventListener("keydown", ev => {
+      if (!owns() || s.invalid || s.busy || ev.isComposing || ev.keyCode === 229 || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+      if (ev.key === "F6") { ev.preventDefault(); save.focus(); return; }
+      if (ev.key !== "Tab") return;
+      ev.preventDefault();
+      // The prior Paper native, undoable selected-paragraph indentation.
+      const value=field.value, start=field.selectionStart, end=field.selectionEnd;
+      const first=start===0?0:value.lastIndexOf("\n",start-1)+1;
+      const last=end>start && value[end-1]==="\n"?end-1:end;
+      let boundary=value.indexOf("\n",last);
+      if(boundary<0)boundary=value.length;
+      const block=value.slice(first,boundary), originals=block.split("\n");
+      const edits=originals.map(line => ev.shiftKey ? -(line.match(/^ {1,2}/)?.[0].length || 0)
+        : (line.match(/^ */)?.[0].length || 0) <= 14 ? 2 : 0);
+      const replacement=originals.map((line,i) =>
+        edits[i]>0?"  "+line:edits[i]<0?line.slice(-edits[i]):line).join("\n");
+      if(replacement===block)return;
+      function remap(offset) {
+        let pos=first, delta=0;
+        for(let i=0;i<originals.length;i++){
+          const length=originals[i].length, change=edits[i];
+          if(offset<=pos+length) return pos+delta+Math.max(0,offset-pos+change);
+          pos+=length+1; delta+=change;
+        }
+        return offset+delta;
+      }
+      const nextStart=remap(start), nextEnd=remap(end);
+      field.setSelectionRange(first,boundary);
+      let inserted=false;
+      try { inserted=doc.execCommand("insertText",false,replacement); } catch(_error) {}
+      if(field.value!==value){
+        setDirty();
+        field.setSelectionRange(nextStart,nextEnd);
+      }else{
+        field.setSelectionRange(start,end);
+        if(!inserted)setStatusText("Indent unavailable in this browser");
+      }
+    });
+    dialog.addEventListener("keydown", ev => {
+      if (!owns()) return;
+      if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && String(ev.key).toLowerCase()==="s") {
+        ev.preventDefault(); ev.stopPropagation(); void savePaper(false); return;
+      }
+      if (ev.key==="Escape") {
+        ev.preventDefault(); ev.stopPropagation();
+        if (!decision.hidden) hideDecision(); else requestClose();
+        return;
+      }
+      if (!decision.hidden && ["ArrowUp","ArrowDown"].includes(ev.key)) {
+        ev.preventDefault();
+        const actions=[decisionSave,discard,cancel].filter(btn=>!btn.disabled);
+        const i=actions.indexOf(doc.activeElement);
+        actions[(i+(ev.key==="ArrowUp"?actions.length-1:1))%actions.length]?.focus();
+      }
+    });
+    dialog.addEventListener("cancel", ev => { ev.preventDefault(); requestClose(); });
+    save.addEventListener("click", () => void savePaper(false));
+    saveClose.addEventListener("click", () => void savePaper(true));
+    close.addEventListener("click", requestClose);
+    decisionSave.addEventListener("click", () => void savePaper(true));
+    discard.addEventListener("click", () => {
+      if (!s.busy && (!s.appliedPending || s.invalid)) finishClose();
+    });
+    cancel.addEventListener("click", hideDecision);
+    integratedPaper = s;
+    try {
+      doc.body.appendChild(dialog);
+      dialog.showModal();
+      if (!owns() || !paperAuthorityCurrent(s.payload)) throw new Error("Paper opening refused");
+      field.readOnly = false;
+      save.disabled = saveClose.disabled = false;
+      field.focus({preventScroll:true});
+      return true;
+    } catch (_error) {
+      integratedPaper = null;
+      field.value = "";
+      dialog.remove();
+      return false;
+    }
+  }
+
+  if (typeof global.addEventListener === "function") global.addEventListener("beforeunload", ev => {
+    if (!hasIntegratedPaperDraft()) return;
+    ev.preventDefault();
+    ev.returnValue = "";
+  });
+
+  global.PocketNodePopoutEditor = Object.freeze({ open: open, apply: apply, applyAndSave: applyAndSave,
+    isIntegratedPaperOpen, hasIntegratedPaperDraft, refreshIntegratedPaperAuthority });
 })(window);

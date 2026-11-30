@@ -328,6 +328,7 @@ function orderedFilterWordPrefixMatch(query, candidate) {
 }
 
 function renderTree(options = {}) {
+  window.PocketNodePopoutEditor?.refreshIntegratedPaperAuthority?.();
   clearMainMountedNodeRegistry();
   const paperPreview = workingEditionPaperPreview();
   el.treeRoot?.classList?.toggle("we01PaperPreview", false);
@@ -527,7 +528,7 @@ function renderTree(options = {}) {
           actions.appendChild(button);
         };
         action("Open Paper", () => {
-          // Presentation only. The existing owned editor checks source and revision.
+          // Integrated presentation; the existing canonical editor checks source and revision.
           window.PocketNodePopoutEditor?.open(node.id, { paperMode: true });
         });
         action("Edit thought", () => {
