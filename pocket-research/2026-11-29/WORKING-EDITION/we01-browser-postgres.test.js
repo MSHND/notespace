@@ -1077,11 +1077,17 @@ async function runWritingWitness(t,hosted,paper=false){
   assert.deepEqual(initialContent,{revision:1,localRevision:1,same:true,schema:"portal.export.v1",blank:true});
   assert.deepEqual(await contents(a.page),[]);
   const input=a.page.locator("input.labelEdit:visible");
-  await a.page.getByRole("button",{name:"Write a thought",exact:true}).click();
-  await input.waitFor({state:"visible"});
-  const root=await input.getAttribute("data-edit-id");
-  assert.ok(root);
-  await typeAndCommit(a.page,root,"Call electrician.");
+  let root, paperInitial;
+  if(paper){
+    const created=await runBlankPaperCapture(a,sql,pocket);
+    root=created.root;paperInitial=created.canon;
+  }else{
+    await a.page.getByRole("button",{name:"Write a thought",exact:true}).click();
+    await input.waitFor({state:"visible"});
+    root=await input.getAttribute("data-edit-id");
+    assert.ok(root);
+    await typeAndCommit(a.page,root,"Call electrician.");
+  }
   const rootRow=a.page.locator('.row[data-node-id='+JSON.stringify(root)+']');
   await rootRow.getByRole("button",{name:"Add child",exact:true}).click();
   await input.waitFor({state:"visible"});
@@ -1090,8 +1096,9 @@ async function runWritingWitness(t,hosted,paper=false){
   await typeAndCommit(a.page,child,"Ask about downstairs lighting.");
   const first=await we01VisibleSave(a,sql,pocket);
   const canonA=await readRestrictedCanon(a.page,pocket);
-  assert.equal(first.head.revision,2);
+  assert.equal(first.head.revision,paper ? 3 : 2);
   assert.deepEqual(canonA.head,first.head);
+  if(paper)assert.deepEqual(canonA.metadata.units.find(x=>x.nodeId===root),paperInitial.metadata.units.find(x=>x.nodeId===root));
   assert.equal(canonA.metadata.units.length,2);
   assert.equal(canonA.nodes.length,2);
   const rootA=canonA.metadata.units.find(x=>x.nodeId===root);
@@ -1179,6 +1186,62 @@ async function paperIntegratedObservation(page,phase){
   console.log("PAPER_INTEGRATED phase="+phase+" mounted="+observation.mounted+" active="+observation.active+
     " writable="+observation.writable+" ready="+observation.ready+" focused="+observation.focused);
 }
+async function runBlankPaperCapture(client,sql,pocket){
+  const page=client.page;
+  const entry=page.getByRole("button",{name:"Write on Paper",exact:true});
+  const surface=page.getByRole("dialog",{name:"Paper writing surface",exact:true});
+  const field=surface.getByRole("textbox",{name:"Paper",exact:true});
+  const start=client.responses.length;
+  await entry.click();
+  await field.waitFor({state:"visible"});
+  await page.waitForFunction(()=>document.activeElement?.id==="paperText");
+  assert.equal(await field.inputValue(),"");
+  assert.equal(await field.isEditable(),true);
+  assert.equal(await surface.evaluate(node=>node.matches(":modal")),true);
+  assert.deepEqual(await contents(page),[]);
+  await page.keyboard.type("Discard this fictional draft.");
+  assert.deepEqual(await contents(page),[]);
+  await surface.getByRole("button",{name:"Close editor",exact:true}).click();
+  await surface.getByRole("dialog",{name:"Unsaved changes"}).waitFor({state:"visible"});
+  await surface.getByRole("button",{name:"Exit without saving",exact:true}).click();
+  await surface.waitFor({state:"hidden"});
+  assert.deepEqual(await contents(page),[]);
+  assert.equal(await page.evaluate(()=>hasPocketUnsavedChanges()),false);
+  assert.equal(client.responses.slice(start).filter(x=>x.route===ROUTES.compareAndSetShadowHead).length,0);
+  await entry.click();
+  await field.waitFor({state:"visible"});
+  await page.waitForFunction(()=>document.activeElement?.id==="paperText");
+  await page.keyboard.type("Call electrician.");
+  await field.press("Enter");
+  await field.pressSequentially("A new Paper paragraph.");
+  const expected="Call electrician.\nA new Paper paragraph.";
+  assert.equal(await field.inputValue(),expected);
+  assert.deepEqual(await contents(page),[]);
+  const beforeSave=client.responses.length;
+  await surface.getByRole("button",{name:"save",exact:true}).click();
+  await surface.locator("#paperSaveState.saved").waitFor({state:"visible",timeout:45000});
+  assert.equal(await surface.locator("#paperSaveState").textContent(),"saved");
+  assert.equal(await page.evaluate(()=>hasPocketUnsavedChanges()),false);
+  const settlements=client.responses.slice(beforeSave).filter(x=>x.route===ROUTES.compareAndSetShadowHead&&x.response.request().postDataJSON().workingEdition==="settle");
+  assert.equal(settlements.length,1);
+  assert.equal(settlements[0].response.status(),200);
+  const head=await observeRestrictedReceipt(sql,pocket,settlements[0].response.request().postDataJSON());
+  assert.equal(head.revision,2);
+  const canon=await readPaperCanon(page,pocket);
+  assert.deepEqual(canon.head,head);
+  assert.equal(canon.nodes.length,1);
+  const root=canon.nodes[0].id;
+  assert.ok(root);
+  assert.equal(canon.nodes[0].label,"Call electrician.");
+  assert.equal(canon.nodes[0].parentId,"root");
+  assert.equal(canon.nodes[0].text,expected);
+  assert.equal(canon.metadata.units.length,1);
+  assert.ok(canon.metadata.units[0].unitId!==root);
+  await surface.getByRole("button",{name:"Close editor",exact:true}).click();
+  await surface.waitFor({state:"hidden"});
+  await page.locator('.row[data-node-id='+JSON.stringify(root)+']').getByRole("button",{name:"Open Paper",exact:true}).waitFor({state:"visible"});
+  return {root,canon};
+}
 async function runPaperWitness(browser,origin,client,prf,sql,pocket,root,child,before){
   const page=client.page;
   await page.locator("#search").fill("");
@@ -1197,6 +1260,10 @@ async function runPaperWitness(browser,origin,client,prf,sql,pocket,root,child,b
     assert.equal(await surface.evaluate(node=>node.matches(":modal")),true);
     assert.equal(client.context.pages().length,pagesBefore);
   }finally{await paperIntegratedObservation(page,"first");}
+  // The initial blank-Paper capture must survive both fresh browser opens.
+  assert.equal(await field.inputValue(),"Call electrician.\nA new Paper paragraph.");
+  await field.press("Control+a");
+  await field.press("Backspace");
   assert.equal(await field.inputValue(),"");
   assert.equal(await surface.locator("#titleInput").isVisible(),false);
   // Send keys to the active document, rather than a locator that focuses itself.

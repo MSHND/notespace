@@ -55,8 +55,11 @@ function buildEmptyState(queryText = "", focusRoot = null) {
     if (workingEditionPaperPreview()) {
       card.classList.add("we01BlankPaper");
       title.textContent = "A little room to think.";
-      text.textContent = "Write something. Enter keeps it here; Save persists it.";
-      addAction("Write a thought", () => addItemsFromPrimaryAction());
+      text.textContent = "Start on Paper, or capture a short item in Tree.";
+      addAction("Write on Paper", () => {
+        if (!window.PocketNodePopoutEditor?.openBlankPaper?.()) setStatus("Paper is not available for this Pocket.", "warn");
+      });
+      addAction("Write a thought", () => addItemsFromPrimaryAction(), "Capture a short Tree item");
     } else {
       title.textContent = "Nothing here yet.";
       text.textContent = "Add the first item when you're ready.";

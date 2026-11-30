@@ -479,14 +479,84 @@
     s.status.className = "paperStatus failed";
     s.status.textContent = "Pocket changed. This draft is concealed and cannot be saved here.";
   }
-  function openIntegratedPaper(payload) {
+  // New Paper is a private memory draft, not a provisional Tree node.
+  // Only explicit Save may enter the existing root capture transaction.
+  function blankCaptureCurrent(payload) {
+    return paperAuthorityCurrent(payload) && payload.sourceOwnerKind === "synced"
+      && typeof global.canModifyPocket === "function" && global.canModifyPocket()
+      && Array.isArray(state.nodes) && state.nodes.length === 0
+      && !state.inlineEdit?.id && !state.focusRootId && !hasUnsavedOps();
+  }
+  function openBlankPaper() {
+    if (typeof global.capturePocketEditorSourceIdentity !== "function") return false;
+    const identity = global.capturePocketEditorSourceIdentity();
+    return openIntegratedPaper({ ...sourceIdentityFromPayload(identity),
+      title: "New thought", text: "", body: "" }, { creating: true });
+  }
+  async function saveNewPaper(s) {
+    if (s.creationAttempted || !blankCaptureCurrent(s.payload)
+        || typeof addItemsFromPrimaryAction !== "function"
+        || typeof commitInlineEdit !== "function"
+        || typeof discardNewInlineProvisional !== "function") {
+      return rejection("blank-capture-not-current", "New thought capture is no longer available.", "New thought not saved — draft retained");
+    }
+    const title = clean(s.draft.split("\n").find(line => line.trim()) || "", 220);
+    if (!title) return rejection("blank-paper", "Write something before saving.", "Nothing written — not saved");
+    const validated = popoutModel().validateSavePayload({ title, text: s.draft });
+    if (!validated.ok) return validated;
+    // Preflight the complete canonical document before touching the working Tree.
+    const prepared = popoutModel().prepareSave({label: title}, {title, text: s.draft});
+    if (!prepared.ok) return prepared;
+    s.creationAttempted = true;
+    let provisionalId = "";
+    try {
+      addItemsFromPrimaryAction();
+      provisionalId = state.inlineEdit?.id || "";
+      if (!provisionalId || state.inlineEdit?.isNew !== true
+          || !paperAuthorityCurrent(s.payload) || !global.canModifyPocket()) {
+        throw new Error("New root refused");
+      }
+      const committed = commitInlineEdit(provisionalId, title);
+      if (!committed?.ok || committed.id !== provisionalId) throw new Error("Root commit refused");
+      // Creation is now a local operation. Never create a second root on retry.
+      s.appliedPending = true;
+      const node = popoutTarget().getById(provisionalId);
+      if (!node || !paperAuthorityCurrent(s.payload)) throw new Error("Created root unavailable");
+      const next = popoutModel().buildPayload(node);
+      if (validateSourceIdentity(next) || next.id !== provisionalId || !next.originalUpdatedAt)
+        throw new Error("Created root source refused");
+      s.payload = next;
+      s.creating = false;
+      s.label.textContent = next.title;
+      s.label.title = next.path || next.title;
+      return await applyAndSave({ ...next, text: s.draft, body: s.draft,
+        updatedAt: new Date().toISOString() }, { exportOptions: { downloadFallback: false } });
+    } catch (_error) {
+      // Only the existing verified provisional rollback may undo a blank root.
+      if (provisionalId && paperAuthorityCurrent(s.payload)
+          && state.inlineEdit?.id === provisionalId && state.inlineEdit?.isNew === true) {
+        try { discardNewInlineProvisional(provisionalId, {isCurrent: () => paperAuthorityCurrent(s.payload)}); }
+        catch (_ignored) {}
+      }
+      if (blankCaptureCurrent(s.payload)) {
+        s.creationAttempted = false;
+        s.appliedPending = false;
+      } else {
+        s.appliedPending = true;
+      }
+      return rejection("new-paper-save-incomplete", "New thought capture did not complete.", "New thought not saved — draft retained");
+    }
+  }
+  function openIntegratedPaper(payload, options = {}) {
+    const creating = options.creating === true;
     if (integratedPaper || !paperAuthorityCurrent(payload) || validateSourceIdentity(payload)
         || typeof workingEditionPaperPreview !== "function" || !workingEditionPaperPreview()
         || typeof global.canModifyPocket !== "function" || !global.canModifyPocket()
         || popoutWindow().hasUnsavedChanges()
         || (typeof global.hasUnsavedDetailsEditorChanges === "function" && global.hasUnsavedDetailsEditorChanges())
         || (typeof global.hasUnsavedInlineTitleDraft === "function" && global.hasUnsavedInlineTitleDraft())
-        || !payload.originalUpdatedAt || typeof payload.text !== "string") return false;
+        || (creating ? !blankCaptureCurrent(payload) : !payload.originalUpdatedAt)
+        || typeof payload.text !== "string") return false;
 
     const doc = global.document;
     const dialog = doc.createElement("dialog");
@@ -537,7 +607,7 @@
     const discard = button(decision, "Exit without saving");
     const cancel = button(decision, "Go back to editing");
     const s = { payload: { ...payload }, dialog, field, label, save, saveClose, status, warning, decisionSave, discard,
-      draft: payload.text, dirty: false, busy: false, invalid: false, appliedPending: false };
+      draft: payload.text, dirty: false, busy: false, invalid: false, appliedPending: false, creating, creationAttempted: false };
     const owns = () => integratedPaper === s && dialog.isConnected && dialog.open;
     const setStatusText = (message, kind = "") => {
       status.className = "paperStatus" + (kind ? " " + kind : "");
@@ -576,8 +646,12 @@
       integratedPaper = null;
       dialog.close();
       dialog.remove();
-      if (paperAuthorityCurrent(s.payload) && typeof focusRowByNodeId === "function") {
-        focusRowByNodeId(s.payload.id, { instant: true });
+      if (paperAuthorityCurrent(s.payload)) {
+        if (s.payload.id && typeof focusRowByNodeId === "function") {
+          focusRowByNodeId(s.payload.id, { instant: true });
+        } else {
+          doc.querySelector("#treeRoot .we01BlankPaper .emptyStateAction")?.focus({preventScroll:true});
+        }
       }
       return true;
     }
@@ -605,7 +679,7 @@
       setStatusText("saving…");
       let result;
       try {
-        result = await applyAndSave({
+        result = s.creating ? await saveNewPaper(s) : await applyAndSave({
           ...s.payload, text: s.draft, body: s.draft, updatedAt: new Date().toISOString()
         }, { exportOptions: { downloadFallback: false } });
       } catch (_error) { result = { ok: false, reason: "write-failed" }; }
@@ -728,5 +802,5 @@
   });
 
   global.PocketNodePopoutEditor = Object.freeze({ open: open, apply: apply, applyAndSave: applyAndSave,
-    isIntegratedPaperOpen, hasIntegratedPaperDraft, refreshIntegratedPaperAuthority });
+    openBlankPaper, isIntegratedPaperOpen, hasIntegratedPaperDraft, refreshIntegratedPaperAuthority });
 })(window);
