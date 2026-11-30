@@ -1098,7 +1098,42 @@ async function runWritingWitness(t,hosted,paper=false){
   const canonA=await readRestrictedCanon(a.page,pocket);
   assert.equal(first.head.revision,paper ? 3 : 2);
   assert.deepEqual(canonA.head,first.head);
-  if(paper)assert.deepEqual(canonA.metadata.units.find(x=>x.nodeId===root),paperInitial.metadata.units.find(x=>x.nodeId===root));
+  if(paper){
+    // Canon versions include the node's ordered child-sequence ref, not just
+    // its payload. Child insertion must advance the parent version, never
+    // replace its unit identity or modify its title/body.
+    const prior=paperInitial.metadata.units.find(x=>x.nodeId===root);
+    const parent=canonA.metadata.units.find(x=>x.nodeId===root);
+    const added=canonA.metadata.units.find(x=>x.nodeId===child);
+    const accepted=await readPaperCanon(a.page,pocket);
+    const change=canonA.metadata.lastChange;
+    const parentEffect=change.effects.find(x=>x.nodeId===root);
+    const childEffect=change.effects.find(x=>x.nodeId===child);
+    const sameNode=!!prior&&!!parent&&prior.nodeId===parent.nodeId;
+    const sameUnit=!!prior&&!!parent&&prior.unitId===parent.unitId;
+    const advanced=!!prior&&!!parent&&prior.versionId!==parent.versionId;
+    const sameContent=JSON.stringify(accepted.nodes.find(x=>x.id===root))===JSON.stringify(paperInitial.nodes.find(x=>x.id===root));
+    const linkedParent=!!parentEffect&&!!prior&&!!parent&&parentEffect.unitId===prior.unitId
+      &&parentEffect.originalVersionId===prior.versionId&&parentEffect.acceptedVersionId===parent.versionId;
+    const linkedChild=!!childEffect&&!!added&&childEffect.unitId===added.unitId
+      &&childEffect.originalVersionId===null&&childEffect.acceptedVersionId===added.versionId;
+    console.log("PAPER_STRUCTURE node="+sameNode+" unit="+sameUnit+" advanced="+advanced+
+      " content="+sameContent+" parent="+linkedParent+" child="+linkedChild);
+    assert.ok(prior&&parent&&added);
+    assert.equal(parent.nodeId,prior.nodeId);
+    assert.equal(parent.unitId,prior.unitId);
+    assert.notEqual(parent.versionId,prior.versionId);
+    assert.deepEqual(parent,{...prior,versionId:parent.versionId});
+    assert.deepEqual(accepted.head,first.head);
+    assert.deepEqual(accepted.metadata,canonA.metadata);
+    assert.deepEqual(accepted.nodes.find(x=>x.id===root),paperInitial.nodes.find(x=>x.id===root));
+    assert.deepEqual(accepted.nodes.find(x=>x.id===child),{id:child,parentId:root,label:"Ask about downstairs lighting.",text:""});
+    assert.deepEqual(change.originalHead,paperInitial.head);
+    assert.deepEqual(canonA.metadata.acceptedChanges,[...paperInitial.metadata.acceptedChanges,change.changeId]);
+    assert.equal(change.effects.length,2);
+    assert.deepEqual(parentEffect,{nodeId:root,unitId:prior.unitId,originalVersionId:prior.versionId,acceptedVersionId:parent.versionId});
+    assert.deepEqual(childEffect,{nodeId:child,unitId:added.unitId,originalVersionId:null,acceptedVersionId:added.versionId});
+  }
   assert.equal(canonA.metadata.units.length,2);
   assert.equal(canonA.nodes.length,2);
   const rootA=canonA.metadata.units.find(x=>x.nodeId===root);
@@ -1137,7 +1172,15 @@ async function runWritingWitness(t,hosted,paper=false){
   assert.notEqual(rootB.versionId,rootA.versionId);
   assert.deepEqual(canonB.metadata.units.find(x=>x.nodeId===child),childA);
   await we01Filter(b.page,"elec ema",root);
-  await b.page.locator("#search").fill("cal");
+  if(paper){
+    // The old title remains actual Paper text; Filter searches body as well.
+    await we01Filter(b.page,"cal",root);
+    const accepted=await readPaperCanon(b.page,pocket);
+    assert.deepEqual(accepted.head,second.head);
+    assert.equal(accepted.nodes.find(x=>x.id===root).label,"Email electrician.");
+    assert.equal(accepted.nodes.find(x=>x.id===root).text,paperInitial.nodes[0].text);
+    await b.page.locator("#search").fill("notpresentfictionalprefix");
+  }else await b.page.locator("#search").fill("cal");
   await b.page.locator('.row[data-node-id='+JSON.stringify(root)+']').waitFor({state:"hidden"});
   assert.equal(await b.page.locator('.row[data-node-id='+JSON.stringify(root)+']').count(),0);
   await b.page.locator("#search").fill("");
