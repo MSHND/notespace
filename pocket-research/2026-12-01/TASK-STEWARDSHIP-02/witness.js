@@ -17,14 +17,14 @@ function safeError(e){
    return m?[m[1]+":"+m[2]+":"+m[3]]:[];
  }).slice(0,5);
  const property=typeof e?.message==="string"?e.message.match(/^Cannot read properties of (undefined|null) \(reading '([A-Za-z0-9_]{1,40})'\)$/):null;
- return {name:tag(e?.name),code:tag(e?.code),...diagnostic,frames,...(property?{propertyOf:property[1],property:property[2]}:{})};
+ return {name:tag(e?.name),code:tag(e?.code),causeCode:tag(e?.cause?.code),...diagnostic,frames,...(property?{propertyOf:property[1],property:property[2]}:{})};
 }
 (async()=>{
  const uri=new URL(process.env.STEWARDSHIP_FIXTURE_DATABASE_URL||"invalid:");
  assert.equal(uri.protocol,"postgresql:");assert.equal(uri.hostname,"127.0.0.1");assert.equal(uri.username,"fixture");assert.equal(uri.pathname,"/task_stewardship_fixture");assert.equal(uri.search,"");assert.equal(uri.hash,"");
  for(const k of Object.keys(process.env))assert(!/^POCKET_PROJECT_DOCS_|^POCKET_SYNC_DATABASE_URL$|^DATABASE_URL$|^RENDER_/.test(k),"PROTECTED_ENV");
  const admin=new Pool({connectionString:uri.href,max:6,connectionTimeoutMillis:5000,query_timeout:20000});
- let runtime=null,server=null,app=null,config=null,store=null,passed=0,seq=0;
+ let runtime=null,server=null,app=null,config=null,store=null,passed=0,seq=0,jwksRequests=0;
  const bytes=Object.create(null);const check=()=>{passed++;diagnostic.checks=passed;};
  const waiters=async count=>{
    for(let i=0;i<100;i++){if((await admin.query("SELECT count(*)::int n FROM pg_locks WHERE locktype='advisory' AND NOT granted AND objid=$1",[LOCK])).rows[0].n>=count)return;await pause(20);}
@@ -75,7 +75,7 @@ function safeError(e){
    async function listen(port,enabled){
      server=http.createServer(async(req,res)=>{
        try{
-         if(req.url==="/jwks"){res.setHeader("Content-Type","application/json");res.end(JSON.stringify({keys:[jwk]}));return;}
+         if(req.url==="/jwks"){jwksRequests++;res.setHeader("Connection","close");res.setHeader("Content-Type","application/json");res.end(JSON.stringify({keys:[jwk]}));return;}
          if(!app||!await app.handle(req,res)){res.statusCode=404;res.end();}
        }catch{if(!res.headersSent){res.statusCode=500;res.end();}else res.destroy();}
      });
@@ -92,11 +92,32 @@ function safeError(e){
    stage("fictional-tokens");
    const owner=await token("owner-a","owner-client"),steward=await token("steward-a","steward-client"),worker=await token("worker-a","worker-client"),wrongWorker=await token("worker-b","other-worker-client"),wrongSteward=await token("steward-b","other-steward-client"),spoof=await token("worker-a","owner-client"),expired=await token("worker-a","worker-client","fixture.tasks.read fixture.tasks.write",audience,Math.floor(Date.now()/1000)-10),wrongAud=await token("worker-a","worker-client","fixture.tasks.read fixture.tasks.write","wrong-audience");
    const legacy=await token("legacy-user","legacy-client","fixture.docs.read fixture.docs.write"),mixed=await token("worker-a","worker-client","fixture.docs.read fixture.docs.write fixture.tasks.read fixture.tasks.write");
+   // Fixture RPCs use one fresh HTTP connection per request. No pooled socket crosses
+   // a server restart, no redirect or retry, and the real signed HTTP/MCP route is retained.
+   function fixturePost(url,headers,body){
+     return new Promise((resolve,reject)=>{
+       const endpoint=new URL(url);
+       assert.equal(endpoint.protocol,"http:");assert.equal(endpoint.hostname,"127.0.0.1");
+       const req=http.request(endpoint,{method:"POST",agent:false,headers:{...headers,Connection:"close","Content-Length":Buffer.byteLength(body)}},res=>{
+         diagnostic.httpStatus=res.statusCode;
+         const chunks=[];
+         res.on("data",chunk=>chunks.push(chunk));
+         res.once("error",reject);
+         res.once("aborted",()=>reject(Object.assign(new Error("fixture HTTP response aborted"),{code:"FIXTURE_RESPONSE_ABORTED"})));
+         res.once("end",()=>{
+           if(!res.complete){reject(Object.assign(new Error("fixture HTTP response incomplete"),{code:"FIXTURE_RESPONSE_INCOMPLETE"}));return;}
+           resolve({status:res.statusCode,headers:{get:name=>res.headers[name.toLowerCase()]??null},text:async()=>Buffer.concat(chunks).toString("utf8")});
+         });
+       });
+       req.once("error",reject);
+       req.end(body);
+     });
+   }
    async function rpc(tok,method,params,status=200,allowRpcError=false){
      const id=++seq,body=JSON.stringify({jsonrpc:"2.0",id,method,params});
      const operation=method==="tools/call"?params.name:method;
      diagnostic.operation=/^[a-z_/]{1,64}$/.test(operation)?operation:"other";diagnostic.httpStatus=null;diagnostic.responseKind="none";
-     const response=await fetch(config.resourceUrl,{method:"POST",headers:{"Content-Type":"application/json",Accept:"application/json, text/event-stream",Authorization:"Bearer "+tok,"MCP-Protocol-Version":"2025-06-18"},body});
+     const response=await fixturePost(config.resourceUrl,{"Content-Type":"application/json",Accept:"application/json, text/event-stream",Authorization:"Bearer "+tok,"MCP-Protocol-Version":"2025-06-18"},body);
      diagnostic.httpStatus=response.status;const raw=await response.text();assert.equal(response.status,status,method);
      const k=method==="tools/call"?params.name:method;const c=bytes[k]??={requests:0,requestBytes:0,responseBytes:0};c.requests++;c.requestBytes+=Buffer.byteLength(body);c.responseBytes+=Buffer.byteLength(raw);
      if(status!==200)return null;
@@ -213,8 +234,13 @@ function safeError(e){
    const revoked=await act(owner,op(w.task,"revoke",{revision:started.revision}));assert.equal(revoked.state,"HOLD");assert((await reservations(w.task))>0);
    // Stop the actual HTTP listener and replace runtime pool and verifier. Database is unchanged.
    stage("restart-and-recovery");
-   await stopServer();await runtime.end();runtime=newRuntime();store=createProjectDocumentsPostgresStore({pool:runtime});await listen(port,true);
+   const oldServer=server,oldRuntime=runtime,oldStore=store,oldApp=app,oldResource=config.resourceUrl,oldJwks=config.jwksUrl,oldJwksRequests=jwksRequests;
+   await stopServer();assert.equal(oldServer.listening,false);await runtime.end();
+   runtime=newRuntime();store=createProjectDocumentsPostgresStore({pool:runtime});
+   assert.equal(await listen(port,true),port);assert.equal(config.resourceUrl,oldResource);assert.equal(config.jwksUrl,oldJwks);
+   assert.notEqual(server,oldServer);assert.notEqual(runtime,oldRuntime);assert.notEqual(store,oldStore);assert.notEqual(app,oldApp);
    assert.equal((await read(w.task)).state,"HOLD");
+   assert(jwksRequests>oldJwksRequests,"restarted verifier must fetch fictional JWKS");
    const past=await call(steward,"task_receipt",{task:w.task,operation:redeem.operation},true);assert.equal(past,null); // no worker receipt disclosure
    await call(worker,"worker_check",workerCheck,true);await rpc(expired,"tools/list",{},401);
    const tempId=temporary+"/created-id";
