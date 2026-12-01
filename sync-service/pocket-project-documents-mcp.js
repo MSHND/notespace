@@ -229,7 +229,8 @@ function parseToolInput(name, value) {
 
 function createProjectDocumentsMcpServer(input) {
   if (!input || typeof input !== "object" || Array.isArray(input)
-      || Object.keys(input).length !== 3
+      || Object.keys(input).length !== (Object.hasOwn(input,"taskSurface") ? 4 : 3)
+      || (Object.hasOwn(input,"taskSurface") && (!input.taskSurface || ["definitions","legacyAllowed","has","call"].some(k=>typeof input.taskSurface[k]!=="function")))
       || !Object.hasOwn(input, "store") || !Object.hasOwn(input, "authInfo") || !Object.hasOwn(input, "config")
       || !input.store || ["list", "read", "create", "update"].some((name) => typeof input.store[name] !== "function")
       || !input.authInfo || !Array.isArray(input.authInfo.scopes)
@@ -245,11 +246,16 @@ function createProjectDocumentsMcpServer(input) {
   );
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: definitions,
+    tools: [...(!input.taskSurface || input.taskSurface.legacyAllowed(input.authInfo) ? definitions : []), ...(input.taskSurface ? await input.taskSurface.definitions(input.authInfo) : [])],
   }));
 
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const toolName = request.params.name;
+    if (input.taskSurface?.has(toolName)) {
+      try { return successResult(await input.taskSurface.call(input.authInfo,toolName,request.params.arguments)); }
+      catch (_error) { return errorResult("Scoped task operation denied or unavailable."); }
+    }
+    if (input.taskSurface && !input.taskSurface.legacyAllowed(input.authInfo)) return errorResult("Legacy document access denied for task credential.");
     if (!TOOL_NAMES.includes(toolName)) {
       throw new McpError(ErrorCode.MethodNotFound, "Unknown Pocket project document tool.");
     }

@@ -4,6 +4,7 @@ on:
   push:
     branches-ignore:
       - research/task-stewardship-01-20261201
+      - research/task-stewardship-02-20261201
   pull_request:
 
 permissions:

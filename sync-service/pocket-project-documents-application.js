@@ -101,7 +101,8 @@ function unauthorized(response, config, description = "A valid access token is r
 
 function createProjectDocumentsApplication(input) {
   if (!input || typeof input !== "object" || Array.isArray(input)
-      || Object.keys(input).length !== 3
+      || Object.keys(input).length !== (Object.hasOwn(input,"taskSurface") ? 4 : 3)
+      || (Object.hasOwn(input,"taskSurface") && (!input.taskSurface || !Array.isArray(input.taskSurface.scopes)))
       || !input.config || typeof input.config.mcpRoot !== "string"
       || typeof input.config.resourceMetadataUrl !== "string"
       || !input.store || ["list", "read", "create", "update"].some((name) => typeof input.store[name] !== "function")
@@ -133,7 +134,7 @@ function createProjectDocumentsApplication(input) {
       json(response, 200, {
         resource: config.resourceUrl,
         authorization_servers: [config.issuer],
-        scopes_supported: [config.readScope, config.writeScope],
+        scopes_supported: [config.readScope, config.writeScope, ...(input.taskSurface?.scopes ?? [])],
         bearer_methods_supported: ["header"],
       }, request.method === "HEAD");
       return true;
@@ -159,7 +160,7 @@ function createProjectDocumentsApplication(input) {
 
     const priorAuth = request.auth;
     request.auth = authInfo;
-    const server = createProjectDocumentsMcpServer({ store: input.store, authInfo, config });
+    const server = createProjectDocumentsMcpServer({ store: input.store, authInfo, config, ...(input.taskSurface ? {taskSurface:input.taskSurface} : {}) });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     try {
       await server.connect(transport);
