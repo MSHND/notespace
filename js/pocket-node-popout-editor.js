@@ -466,7 +466,7 @@
   function refreshIntegratedPaperAuthority() {
     const s = integratedPaper;
     if (!s || s.invalid) return;
-    if (paperAuthorityCurrent(s.payload)) {
+    if (paperAuthorityCurrent(s.payload) && (!s.creating || !s.copySource || paperCopySourceCurrent(s.copySource))) {
       // Refresh only the lawful, already retrieved presentation; never mutate Canon.
       s.refreshHistory?.();
       return;
@@ -595,14 +595,27 @@
       path: context.path, text: "", body: "" }, { creating: true, context,
       returnToFilter: options.returnToFilter === true });
   }
+  // Content-only copy from an exact current source. Never clone authority or other metadata.
+  function paperCopySourceCurrent(source) {
+    if (!source || !navigationId(source.id,80)) return false;
+    const node = popoutTarget().getById(source.id);
+    if (!node || isManagedSystemBucketNode(node)) return false;
+    const current = popoutModel().buildPayload(node);
+    return paperAuthorityCurrent(current) && !current.readOnly && !validateSourceIdentity(current)
+      && ["v2","details"].includes(current.contentKind) && current.id === source.id
+      && current.originalUpdatedAt === source.versionTime && current.title === source.title
+      && current.text === source.text && popoutTarget().getById(source.id) === node;
+  }
   async function saveNewPaper(s) {
     if (s.creationAttempted || !blankCaptureCurrent(s.payload) || !contextParentCurrent(s.context)
+        || (s.copySource && !paperCopySourceCurrent(s.copySource))
         || (s.context ? typeof insertChildUnder !== "function" : typeof addItemsFromPrimaryAction !== "function")
         || typeof commitInlineEdit !== "function"
         || typeof discardNewInlineProvisional !== "function") {
       return rejection("blank-capture-not-current", "New thought capture is no longer available.", "New thought not saved — draft retained");
     }
-    const title = clean(s.draft.split("\n").find(line => line.trim()) || "", 220);
+    const title = s.copySource && s.draft === s.copySource.text
+      ? s.copySource.title : clean(s.draft.split("\n").find(line => line.trim()) || "", 220);
     if (!title) return rejection("blank-paper", "Write something before saving.", "Nothing written — not saved");
     const validated = popoutModel().validateSavePayload({ title, text: s.draft });
     if (!validated.ok) return validated;
@@ -619,7 +632,7 @@
       if (!provisionalId || state.inlineEdit?.isNew !== true
           || state.nodes.find(node => node.id === provisionalId)?.parentId !== parentId
           || !paperAuthorityCurrent(s.payload) || !global.canModifyPocket()
-          || !contextParentCurrent(s.context)) {
+          || !contextParentCurrent(s.context) || (s.copySource && !paperCopySourceCurrent(s.copySource))) {
         throw new Error("New thought placement refused");
       }
       // Capture time belongs to the new thought, not to its later edits or Tree placement.
@@ -627,6 +640,7 @@
       const provisional = popoutTarget().getById(provisionalId);
       if (!provisional || !paperAuthorityCurrent(s.payload)) throw new Error("Capture time source refused");
       provisional.paperCapturedAt = new Date().toISOString();
+      if (s.copySource) provisional.paperCopiedFrom = {nodeId:s.copySource.id,versionTime:s.copySource.versionTime};
       const committed = commitInlineEdit(provisionalId, title);
       if (!committed?.ok || committed.id !== provisionalId) throw new Error("New thought commit refused");
       // Creation is now a local operation. Never create a second thought on retry.
@@ -744,7 +758,7 @@
     const discard = button(decision, "Exit without saving");
     const cancel = button(decision, "Go back to editing");
     const s = { payload: { ...payload }, dialog, field, label, save, saveClose, saveNew, status, warning, decisionSave, discard,
-      draft: payload.text, dirty: false, busy: false, invalid: false, appliedPending: false, creating, context, creationAttempted: false, besideAnchor: null };
+      draft: payload.text, dirty: false, busy: false, invalid: false, appliedPending: false, creating, context, creationAttempted: false, besideAnchor: null, copySource: null, copyPlacement: null };
     const owns = () => integratedPaper === s && dialog.isConnected && dialog.open;
     let historyLimit = 2, earlierExtra = 0, laterExtra = 0;
     // Native content sizing keeps selection and IME composition in one textarea.
@@ -883,13 +897,17 @@
       const lift = lifted;
       if (!lift) return false;
       lifted = null;
-      if (place) storeLayout(lift.row,lift.entry,lift.next);
+      if (place && !lift.copy) storeLayout(lift.row,lift.entry,lift.next);
       lift.row.removeAttribute("data-paper-lifted");
+      lift.row.removeAttribute("data-paper-copy-lift");
       lift.row.style.removeProperty("--paper-lift-x");
       lift.row.style.removeProperty("--paper-lift-y");
       lift.handle.setAttribute("aria-pressed","false");
       if (lift.pointer !== null && lift.handle.hasPointerCapture(lift.pointer)) {
         lift.handle.releasePointerCapture(lift.pointer);
+      }
+      if (place && lift.copy && currentSpatialRow(lift.row,lift.entry)) {
+        openCopyDraft(lift.entry.dataset.paperHistoryId,lift.next);
       }
       return true;
     }
@@ -914,11 +932,20 @@
       refreshIntegratedPaperAuthority();
       return false;
     }
-    function beginLift(row, entry, handle, pointer = null, x = 0, y = 0) {
+    function beginLift(row, entry, handle, pointer = null, x = 0, y = 0, copy = false) {
       if (!validSpatialRow(row,entry)) return false;
       endLift();
+      if (copy && s.dirty) {
+        setStatusText("Save or discard the current draft before copying a thought.");
+        field.focus({preventScroll:true}); return false;
+      }
       const original = rowLayout(row);
-      lifted = {row,entry,handle,pointer,x,y,original,next:original,moved:false};
+      lifted = {row,entry,handle,pointer,x,y,original,next:original,moved:false,copy};
+      if (copy) {
+        row.dataset.paperCopyLift = "true";
+        if (pointer === null) previewPlacement({...original,mode:original.mode === "free" ? "free" : "snap",
+          x:original.mode === "free" ? Math.min(45,original.x+5) : Math.min(36,original.x+18)});
+      }
       row.dataset.paperLifted = "true";
       handle.setAttribute("aria-pressed","true");
       return true;
@@ -933,10 +960,11 @@
     function bindSpatialHandle(row,entry,handle) {
       let suppressClick = false;
       handle.addEventListener("pointerdown",ev => {
-        if (!ev.isPrimary || ev.button !== 0 || ev.ctrlKey || ev.metaKey || ev.altKey || ev.shiftKey) return;
-        suppressClick = false;
+        if (!ev.isPrimary || ev.button !== 0 || ev.metaKey || ev.altKey || ev.shiftKey) return;
+        const copy = ev.ctrlKey;
+        suppressClick = copy;
         ev.preventDefault();
-        if (!beginLift(row,entry,handle,ev.pointerId,ev.clientX,ev.clientY)) return;
+        if (!beginLift(row,entry,handle,ev.pointerId,ev.clientX,ev.clientY,copy)) return;
         try { handle.setPointerCapture(ev.pointerId); }
         catch (_error) { endLift(); }
       });
@@ -959,8 +987,10 @@
       handle.addEventListener("pointerup",ev => {
         if (lifted?.handle !== handle || lifted.pointer !== ev.pointerId) return;
         if (!validSpatialRow(row,entry)) { suppressClick = true; return; }
-        suppressClick = lifted.moved;
-        endLift(lifted.moved);
+        suppressClick = lifted.copy || lifted.moved;
+        const bounds = desk.getBoundingClientRect();
+        const inside = ev.clientX >= bounds.left && ev.clientX <= bounds.right && ev.clientY >= bounds.top && ev.clientY <= bounds.bottom;
+        endLift(lifted.moved && (!lifted.copy || inside));
       });
       for (const type of ["pointercancel","lostpointercapture"]) {
         handle.addEventListener(type,ev => {
@@ -970,6 +1000,7 @@
           }
         });
       }
+      handle.addEventListener("contextmenu",ev => { if (ev.ctrlKey || lifted?.copy) ev.preventDefault(); });
       handle.addEventListener("click",ev => {
         ev.stopPropagation();
         if (ev.detail !== 0 && suppressClick) { suppressClick = false; return; }
@@ -1002,6 +1033,9 @@
         el.style.removeProperty("--paper-pair-row");
       }
       returnFlow.hidden = true;
+      field.removeAttribute("data-paper-copy-placement");
+      field.style.removeProperty("--paper-copy-x");
+      field.style.removeProperty("--paper-copy-y");
     }
     function findBesideAnchor(id) {
       if (!navigationId(id,80) || id === s.payload.id) return null;
@@ -1051,8 +1085,45 @@
         return global.localStorage.getItem(layoutKey) === encoded;
       } catch (_error) { return false; }
     }
+    function applyCopyPlacement(scope) {
+      if (page.dataset.paperBeside === "true") return;
+      const node = !s.creating && popoutTarget().getById(s.payload.id);
+      const v = s.copyPlacement || (node?.paperCopiedFrom && readLayouts(scope).get(s.payload.id));
+      if (!v || !validLayout(v) || v.beside || v.mode === "flow") return;
+      field.dataset.paperCopyPlacement = v.mode;
+      field.style.setProperty("--paper-copy-x",v.x+"%");
+      field.style.setProperty("--paper-copy-y",v.y+"px");
+      returnFlow.hidden = false;
+    }
+    function writeCopyLayout(scope,id,v,sourceId) {
+      if (!scope || historyScope() !== scope || s.creating || s.payload.id !== id
+          || !navigationId(id,80) || !validLayout(v) || v.beside) return false;
+      const node = popoutTarget().getById(id);
+      if (!node || !node.paperCopiedFrom || isManagedSystemBucketNode(node)) return false;
+      const payload = popoutModel().buildPayload(node);
+      if (payload.readOnly || validateSourceIdentity(payload) || paperNavigationScope(payload) !== scope) return false;
+      const rows = readLayouts(scope);
+      rows.delete(id);
+      if (v.mode !== "flow" || !v.thread) rows.set(id,v);
+      while (rows.size > limitLayout) rows.delete([...rows.keys()].find(key=>key!==sourceId && key!==id));
+      try {
+        if (historyScope() !== scope) return false;
+        const encoded = JSON.stringify({pocketId:scope,rows:Array.from(rows)});
+        global.localStorage.setItem(layoutKey,encoded);
+        return global.localStorage.getItem(layoutKey) === encoded;
+      } catch (_error) { return false; }
+    }
     returnFlow.addEventListener("click",() => {
       if (!historyScope() || normal.hidden) return;
+      if (field.dataset.paperCopyPlacement) {
+        if (s.creating) s.copyPlacement = defaultLayout();
+        else if (!writeCopyLayout(historyScope(),s.payload.id,defaultLayout(),s.copySource?.id)) {
+          setStatusText("Layout not retained on this device."); return;
+        }
+        else s.copyPlacement = null;
+        refreshHistory();
+        field.focus({preventScroll:true}); return;
+      }
       if (!s.creating && !writeBesideHint(historyScope(),s.payload.id,null)) {
         setStatusText("Layout not retained on this device."); return;
       }
@@ -1136,9 +1207,18 @@
           handle.type = "button";
           handle.setAttribute("aria-label","Lift thought");
           handle.setAttribute("aria-pressed","false");
-          handle.title = "Drag to place, or Enter to lift, arrows to choose, Enter to place, Escape to cancel";
+          handle.title = "Drag to move, Control-drag to copy; Enter to lift, arrows to choose, Enter to place, Escape to cancel";
           bindSpatialHandle(row,entry,handle);
           makeLayoutControls(row,entry);
+          const copy = make("button",row.querySelector(".paperLayoutControls"),"paperCopyThought","Copy");
+          copy.type = "button";
+          copy.setAttribute("aria-label","Copy thought");
+          copy.title = "Lift a copy; arrows choose placement, Enter places, Escape cancels";
+          copy.addEventListener("click",() => {
+            if (!validSpatialRow(row,entry)) return;
+            handle.focus({preventScroll:true});
+            beginLift(row,entry,handle,null,0,0,true);
+          });
           const beside = make("button",row.querySelector(".paperLayoutControls"),"paperWriteBeside","Write beside");
           beside.type = "button";
           beside.setAttribute("aria-label","Write beside this thought");
@@ -1162,9 +1242,22 @@
       writeNew.hidden = s.creating;
       if (field.dataset.paperCurrentId !== active) field.dataset.paperCurrentId = active;
       applyBeside(requestedAnchor);
+      applyCopyPlacement(scope);
     }
     s.refreshHistory = refreshHistory;
-    function switchPaperTarget(id, besideAnchor = "") {
+    function openCopyDraft(id,placement) {
+      const scope = historyScope();
+      if (!scope || s.dirty || !navigationId(id,80) || !validLayout(placement) || placement.beside) return false;
+      const node = popoutTarget().getById(id);
+      if (!node || isManagedSystemBucketNode(node)) return false;
+      const payload = popoutModel().buildPayload(node);
+      if (!payload.text?.trim() || !payload.title || !Number.isFinite(Date.parse(payload.originalUpdatedAt))
+          || paperNavigationScope(payload) !== scope) return false;
+      const source = Object.freeze({id,versionTime:payload.originalUpdatedAt,title:payload.title,text:payload.text});
+      if (!paperCopySourceCurrent(source)) return false;
+      return switchPaperTarget("","",{source,placement:{...placement,thread:true}});
+    }
+    function switchPaperTarget(id, besideAnchor = "", copy = null) {
       if (!owns() || s.busy || s.invalid || s.appliedPending) return false;
       endLift();
       if (s.dirty) {
@@ -1186,6 +1279,10 @@
         const identity = global.capturePocketEditorSourceIdentity();
         next = {...sourceIdentityFromPayload(identity),title:"New thought",text:"",body:""};
         if (!blankCaptureCurrent(next) || paperNavigationScope(next) !== scope) return false;
+        if (copy) {
+          if (!paperCopySourceCurrent(copy.source)) return false;
+          next = {...next,title:"New copy",text:copy.source.text,body:copy.source.text};
+        }
       }
       // Same surface, same native textarea; only one active private draft at a time.
       // No operation, Save, change of parent or new authority follows selection alone.
@@ -1194,14 +1291,16 @@
       earlierExtra = laterExtra = 0;
       s.context = null;
       s.besideAnchor = !id && navigationId(besideAnchor,80) ? besideAnchor : null;
+      s.copySource = copy?.source || null;
+      s.copyPlacement = copy?.placement || null;
       s.creationAttempted = false;
       s.draft = next.text;
-      s.dirty = false;
+      s.dirty = !!copy;
       field.value = next.text;
       label.textContent = next.title;
       label.title = next.path || next.title;
       saveNew.title = "Save this thought and begin a fresh Paper";
-      setStatusText("");
+      setStatusText(copy ? "Copy draft — save to create a new thought." : "");
       refreshHistory();
       fitPaperField();
       field.focus({preventScroll:true});
@@ -1353,6 +1452,13 @@
           s.besideAnchor = null;
           refreshHistory();
           if (!retained) setStatusText("saved — beside layout not retained on this device", "saved");
+        }
+        if (result.exported === true && s.copySource && !s.creating) {
+          const retained = writeCopyLayout(historyScope(),s.payload.id,s.copyPlacement || defaultLayout(),s.copySource.id);
+          s.copySource = null;
+          s.copyPlacement = null;
+          refreshHistory();
+          if (!retained) setStatusText("saved — copy layout not retained on this device", "saved");
         }
         if (closeAfter) finishClose(closeDestination);
         else if (nextAfter) {

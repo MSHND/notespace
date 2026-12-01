@@ -280,3 +280,20 @@ body.phoneMode .detailCloseBtn {
   .integratedPaper [data-paper-pair-slot="anchor"] .paperChronologyThread { visibility: hidden; }
   .integratedPaper [data-paper-pair-slot="writing"] { grid-column: 2; }
 }
+
+/* Paper14: one lifted copy preview and one native draft, never a second live editor. */
+.integratedPaper .paperCopyThought {
+  font: inherit; font-size: 11px; color: #526d8b; background: #fff;
+  border: 1px solid #dce4eb; border-radius: 4px; padding: 3px;
+}
+.integratedPaper .paperSpatialRow[data-paper-copy-lift="true"]::after {
+  content: "Copy"; position: absolute; inset-inline-start: 0; inset-block-start: -19px;
+  font-size: 12px; color: #526d8b; background: #fff; padding: 2px 5px; border: 1px solid #dce4eb;
+}
+.integratedPaper .paperSheet[data-paper-copy-placement] {
+  width: calc(100% - var(--paper-copy-x,0%));
+  margin-inline-start: var(--paper-copy-x,0%); margin-block-start: var(--paper-copy-y,0px);
+}
+@media (max-width: 719px) {
+  .integratedPaper .paperSheet[data-paper-copy-placement] { width: 100%; margin-inline-start: 0; }
+}

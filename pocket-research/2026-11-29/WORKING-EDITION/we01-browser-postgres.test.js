@@ -1225,9 +1225,9 @@ async function runWritingWitness(t,hosted,paper=false){
   if(paper)await runPaperWitness(browser,origin,aFresh,prf,sql,pocket,root,child,canonB);
 }
 
-async function readPaperCanon(page,pocket,includeCaptureTimes=false) {
+async function readPaperCanon(page,pocket,includeCaptureTimes=false,includeCopyProvenance=false) {
   // Independent accepted-content read, not the Save controller's cached state.
-  return page.evaluate(async ({id,includeCaptureTimes}) => {
+  return page.evaluate(async ({id,includeCaptureTimes,includeCopyProvenance}) => {
     await PocketSyncDeviceStore.open();
     const record = await PocketSyncDeviceStore.readPocket(id);
     const bundle = await PocketSyncCrypto.openMasterKeyBundle(record.deviceEnvelope.record,
@@ -1244,8 +1244,13 @@ async function readPaperCanon(page,pocket,includeCaptureTimes=false) {
       throw new Error("Canonical provenance missing");
     const snapshot={head:opened.head,metadata:value,nodes:result.document.nodes.map(node=>({id:node.id,parentId:node.parentId,label:node.label,text:PocketNodeContent.readNode(node).text}))};
     if(includeCaptureTimes) snapshot.captureTimes=Object.fromEntries(result.document.nodes.map(n=>[n.id,n.paperCapturedAt||null]));
+    if(includeCopyProvenance) {
+      snapshot.copyProvenance=Object.fromEntries(result.document.nodes.map(n=>[n.id,n.paperCopiedFrom||null]));
+      snapshot.versionTimes=Object.fromEntries(result.document.nodes.map(n=>[n.id,n.updatedAt||null]));
+      snapshot.nodeKeys=Object.fromEntries(result.document.nodes.map(n=>[n.id,Object.keys(n).sort()]));
+    }
     return snapshot;
-  },{id:pocket,includeCaptureTimes});
+  },{id:pocket,includeCaptureTimes,includeCopyProvenance});
 }
 
 async function paperIntegratedObservation(page,phase){
@@ -2338,6 +2343,93 @@ async function runContinuousPaper(client,sql,pocket,baseline,reopen){
   assert.equal(await field.inputValue(),besideText);
   assert.deepEqual(await readPaperCanon(page,pocket,true),nextCanon);
   assert.equal(client.responses.slice(restoredOffset).filter(x=>x.route===ROUTES.compareAndSetShadowHead).length,0);
+  assert.equal(await page.evaluate(()=>hasPocketUnsavedChanges()),false);
+  // Paper14: deliberate modifier-drag and accessible lift. Drop is only a private copy draft.
+  const copyBaseline=await readPaperCanon(page,pocket,true,true);
+  for(let i=0;i<12 && await anchorRow.count()===0 && await more.isVisible();i++) await more.click();
+  const copyOriginal=copyBaseline.nodes.find(n=>n.id===anchorId);
+  assert.ok(copyOriginal?.text.trim());
+  const copySquare=anchorRow.getByRole("button",{name:"Lift thought",exact:true});
+  const copyButton=anchorRow.getByRole("button",{name:"Copy thought",exact:true});
+  const copyOffset=client.responses.length;
+  const copyLayoutBefore=await page.evaluate(()=>localStorage.getItem("pocket.paper.layout.v1"));
+  await copyButton.click();
+  assert.equal(await anchorRow.getAttribute("data-paper-copy-lift"),"true");
+  await copySquare.press("ArrowDown");
+  await copySquare.press("Escape");
+  assert.equal(await anchorRow.getAttribute("data-paper-copy-lift"),null);
+  assert.equal(await field.inputValue(),besideText);
+  assert.deepEqual(await readPaperCanon(page,pocket,true,true),copyBaseline);
+  await copySquare.scrollIntoViewIfNeeded();
+  const copyBox=await copySquare.boundingBox();
+  assert.ok(copyBox&&copyBox.width>0&&copyBox.height>0);
+  await page.mouse.move(copyBox.x+copyBox.width/2,copyBox.y+copyBox.height/2);
+  await page.keyboard.down("Control");
+  try {
+    await page.mouse.down();
+    assert.equal(await anchorRow.getAttribute("data-paper-copy-lift"),"true");
+    await page.mouse.move(copyBox.x+copyBox.width/2+65,copyBox.y+copyBox.height/2,{steps:3});
+    await page.mouse.up();
+  } finally { await page.keyboard.up("Control"); }
+  assert.equal(await field.inputValue(),copyOriginal.text);
+  assert.equal(await field.getAttribute("data-paper-current-id"),"");
+  assert.equal(await field.getAttribute("data-paper-copy-placement"),"snap");
+  assert.equal(await field.evaluate(n=>document.activeElement===n),true);
+  assert.equal(await anchorRow.getAttribute("data-paper-placement"),"flow");
+  assert.equal(await page.evaluate(()=>localStorage.getItem("pocket.paper.layout.v1")),copyLayoutBefore);
+  assert.deepEqual(await readPaperCanon(page,pocket,true,true),copyBaseline);
+  await copyButton.click();
+  assert.equal(await field.inputValue(),copyOriginal.text);
+  assert.equal(await anchorRow.getAttribute("data-paper-copy-lift"),null);
+  assert.equal(client.responses.slice(copyOffset).filter(x=>x.route===ROUTES.compareAndSetShadowHead).length,0);
+  await surface.getByRole("button",{name:"Close editor",exact:true}).click();
+  await surface.getByRole("button",{name:"Exit without saving",exact:true}).click();
+  await surface.waitFor({state:"hidden"});
+  await reopen();
+  assert.equal(await field.inputValue(),besideText);
+  assert.deepEqual(await readPaperCanon(page,pocket,true,true),copyBaseline);
+  assert.equal(await page.evaluate(()=>localStorage.getItem("pocket.paper.layout.v1")),copyLayoutBefore);
+  for(let i=0;i<12 && await anchorRow.count()===0 && await more.isVisible();i++) await more.click();
+  await copyButton.click();
+  await copySquare.press("ArrowDown");
+  await copySquare.press("Enter");
+  assert.equal(await field.inputValue(),copyOriginal.text);
+  assert.equal(await field.getAttribute("data-paper-current-id"),"");
+  const persistCopyOffset=client.responses.length;
+  await surface.getByRole("button",{name:"save",exact:true}).click();
+  await surface.locator("#paperSaveState.saved").waitFor({state:"visible",timeout:45000});
+  const copyCalls=client.responses.slice(persistCopyOffset).filter(x=>x.route===ROUTES.compareAndSetShadowHead);
+  assert.equal(copyCalls.length,1);
+  assert.equal(copyCalls[0].response.status(),200);
+  const copyHead=await observeRestrictedReceipt(sql,pocket,copyCalls[0].response.request().postDataJSON());
+  const copied=await readPaperCanon(page,pocket,true,true);
+  const copyId=await field.getAttribute("data-paper-current-id");
+  assert.ok(copyId && !copyBaseline.nodes.some(n=>n.id===copyId));
+  assert.equal(copied.nodes.length,copyBaseline.nodes.length+1);
+  assert.deepEqual(copied.nodes.find(n=>n.id===copyId),{id:copyId,parentId:"root",label:copyOriginal.label,text:copyOriginal.text});
+  assert.deepEqual(copied.copyProvenance[copyId],{nodeId:anchorId,versionTime:copyBaseline.versionTimes[anchorId]});
+  assert.ok(Date.parse(copied.captureTimes[copyId])>=Math.max(...Object.values(copyBaseline.captureTimes).filter(Boolean).map(Date.parse)));
+  assert.deepEqual(copied.head,copyHead);
+  assert.equal(copyHead.revision,copyBaseline.head.revision+1);
+  for(const node of copyBaseline.nodes) assert.deepEqual(copied.nodes.find(n=>n.id===node.id),node);
+  for(const [id,time] of Object.entries(copyBaseline.captureTimes)) assert.equal(copied.captureTimes[id],time);
+  for(const [id,provenance] of Object.entries(copyBaseline.copyProvenance)) assert.deepEqual(copied.copyProvenance[id],provenance);
+  for(const unit of copyBaseline.metadata.units) assert.deepEqual(copied.metadata.units.find(u=>u.nodeId===unit.nodeId),unit);
+  assert.equal(copied.metadata.units.length,copyBaseline.metadata.units.length+1);
+  assert.deepEqual(copied.nodeKeys[copyId].filter(k=>k!=="paperCopiedFrom"),copyBaseline.nodeKeys[newId]);
+  assert.deepEqual(await page.evaluate(id=>JSON.parse(localStorage.getItem("pocket.paper.layout.v1")).rows.find(([key])=>key===id)[1],copyId),{mode:"snap",x:18,y:32,thread:true});
+  const copyReopenOffset=client.responses.length;
+  await surface.getByRole("button",{name:"Close editor",exact:true}).click();
+  await surface.waitFor({state:"hidden"});
+  await reopen();
+  assert.equal(await field.getAttribute("data-paper-current-id"),copyId);
+  assert.equal(await field.inputValue(),copyOriginal.text);
+  assert.equal(await field.getAttribute("data-paper-copy-placement"),"snap");
+  assert.equal(await field.evaluate(n=>n.style.getPropertyValue("--paper-copy-y")),"32px");
+  await returnFlow.click();
+  assert.equal(await field.getAttribute("data-paper-copy-placement"),null);
+  assert.deepEqual(await readPaperCanon(page,pocket,true,true),copied);
+  assert.equal(client.responses.slice(copyReopenOffset).filter(x=>x.route===ROUTES.compareAndSetShadowHead).length,0);
   assert.equal(await page.evaluate(()=>hasPocketUnsavedChanges()),false);
 }
 
