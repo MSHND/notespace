@@ -700,6 +700,8 @@
     const saveNew = button(bar, "save & new");
     saveNew.title = context ? "Save this thought and begin another in the same context"
       : "Save this thought and begin a fresh Paper";
+    const returnFlow = button(bar, "Return to Flow");
+    returnFlow.hidden = true;
     const close = button(bar, "Tree");
     close.setAttribute("aria-label", "Close editor");
     close.title = "Return to Tree";
@@ -742,7 +744,7 @@
     const discard = button(decision, "Exit without saving");
     const cancel = button(decision, "Go back to editing");
     const s = { payload: { ...payload }, dialog, field, label, save, saveClose, saveNew, status, warning, decisionSave, discard,
-      draft: payload.text, dirty: false, busy: false, invalid: false, appliedPending: false, creating, context, creationAttempted: false };
+      draft: payload.text, dirty: false, busy: false, invalid: false, appliedPending: false, creating, context, creationAttempted: false, besideAnchor: null };
     const owns = () => integratedPaper === s && dialog.isConnected && dialog.open;
     let historyLimit = 2, earlierExtra = 0, laterExtra = 0;
     // Native content sizing keeps selection and IME composition in one textarea.
@@ -777,7 +779,8 @@
     const bound = (n,max) => Math.max(0,Math.min(max,Math.round(n)));
     const defaultLayout = () => ({mode:"flow",x:0,y:0,thread:true});
     function validLayout(v) {
-      return v && typeof v === "object" && Object.keys(v).length === 4
+      return v && typeof v === "object" && (Object.keys(v).length === 4 || (Object.keys(v).length === 5
+          && navigationId(v.beside,80) && v.mode === "snap" && v.x === 18 && v.y === 0 && v.thread === false))
         && ["flow","snap","free"].includes(v.mode)
         && Number.isInteger(v.x) && v.x >= 0 && v.x <= 45
         && Number.isInteger(v.y) && v.y >= 0 && v.y <= 160
@@ -799,6 +802,8 @@
         y:Number(row.dataset.paperY || 0),thread:row.dataset.paperThread !== "false"};
     }
     function drawLayout(row,v) {
+      // A beside hint is only displayed as a pair when its active editor and lawful anchor are present.
+      if (v.beside) v = defaultLayout();
       row.dataset.paperMode = v.mode;
       row.dataset.paperPlacement = v.mode === "flow" ? "flow" : "side";
       row.dataset.paperX = String(v.x);
@@ -988,8 +993,76 @@
         if (lifted?.handle === handle && lifted.pointer === null) endLift();
       });
     }
+    // Presentation-only pair: the existing textarea remains in its chronological DOM slot.
+    // A single active pair shares a grid row; all other visible units keep their order.
+    function resetBeside() {
+      page.removeAttribute("data-paper-beside");
+      for (const el of page.querySelectorAll("[data-paper-pair-slot]")) {
+        el.removeAttribute("data-paper-pair-slot");
+        el.style.removeProperty("--paper-pair-row");
+      }
+      returnFlow.hidden = true;
+    }
+    function findBesideAnchor(id) {
+      if (!navigationId(id,80) || id === s.payload.id) return null;
+      for (const row of [...historyBefore.children,...historyAfter.children]) {
+        const entry = row.querySelector(".paperHistoryEntry");
+        if (entry?.dataset.paperHistoryId === id && currentSpatialRow(row,entry)) return row;
+      }
+      return null;
+    }
+    function applyBeside(id) {
+      const anchor = findBesideAnchor(id);
+      resetBeside();
+      if (!anchor) return;
+      const elements = [...page.children].flatMap(el => el === historyBefore || el === historyAfter
+        ? [...el.children] : el.hidden ? [] : [el]);
+      let index = 0, anchorRow = 0;
+      for (const el of elements) {
+        if (el === field) continue;
+        index++;
+        el.dataset.paperPairSlot = el === anchor ? "anchor" : "full";
+        el.style.setProperty("--paper-pair-row",String(index));
+        if (el === anchor) anchorRow = index;
+      }
+      if (!anchorRow) { resetBeside(); return; }
+      field.dataset.paperPairSlot = "writing";
+      field.style.setProperty("--paper-pair-row",String(anchorRow));
+      page.dataset.paperBeside = "true";
+      returnFlow.hidden = false;
+    }
+    function writeBesideHint(scope, id, anchorId) {
+      if (!scope || historyScope() !== scope || s.creating || s.invalid || s.appliedPending
+          || !navigationId(id,80) || s.payload.id !== id) return false;
+      const node = popoutTarget().getById(id);
+      if (!node || isManagedSystemBucketNode(node)) return false;
+      const payload = popoutModel().buildPayload(node);
+      if (payload.readOnly || validateSourceIdentity(payload) || paperNavigationScope(payload) !== scope) return false;
+      if (anchorId && !findBesideAnchor(anchorId)) return false;
+      const rows = readLayouts(scope);
+      if (!anchorId && !rows.get(id)?.beside) return true;
+      rows.delete(id);
+      if (anchorId) rows.set(id,{mode:"snap",x:18,y:0,thread:false,beside:anchorId});
+      while (rows.size > limitLayout) rows.delete(rows.keys().next().value);
+      try {
+        if (historyScope() !== scope || (anchorId && !findBesideAnchor(anchorId))) return false;
+        const encoded = JSON.stringify({pocketId:scope,rows:Array.from(rows)});
+        global.localStorage.setItem(layoutKey,encoded);
+        return global.localStorage.getItem(layoutKey) === encoded;
+      } catch (_error) { return false; }
+    }
+    returnFlow.addEventListener("click",() => {
+      if (!historyScope() || normal.hidden) return;
+      if (!s.creating && !writeBesideHint(historyScope(),s.payload.id,null)) {
+        setStatusText("Layout not retained on this device."); return;
+      }
+      s.besideAnchor = null;
+      refreshHistory();
+      field.focus({preventScroll:true});
+    });
     function clearHistory() {
       endLift();
+      resetBeside();
       historyBefore.replaceChildren();
       historyAfter.replaceChildren();
       earlier.hidden = true;
@@ -1010,6 +1083,7 @@
           || a.node.id.localeCompare(b.node.id));
       const active = s.creating ? "" : s.payload.id;
       const activeIndex = ordered.findIndex(entry => entry.node.id === active);
+      const requestedAnchor = s.besideAnchor || (!s.creating && readLayouts(scope).get(active)?.beside) || "";
       const start = Math.max(0,Math.min(Math.max(0,ordered.length-historyLimit-(active ? 1 : 0)),
         activeIndex < 0 ? ordered.length : activeIndex)-(activeIndex >= 0 ? earlierExtra : 0));
       // An old resumed thought must not materialise the entire later history.
@@ -1017,8 +1091,10 @@
       const end = activeIndex < 0 ? ordered.length
         : Math.min(ordered.length,activeIndex+1+historyLimit+laterExtra);
       const before = [], after = [];
-      for (let i=start;i<end;i++) {
+      for (let i=0;i<ordered.length;i++) {
         const {node,time}=ordered[i];
+        // A single previously chosen anchor may be included outside the usual bounded window.
+        if ((i < start || i >= end) && node.id !== requestedAnchor) continue;
         if (node.id === active) continue;
         // Re-resolve each displayed node at the same current scope before reading text.
         if (historyScope() !== scope || popoutTarget().getById(node.id) !== node) {
@@ -1063,6 +1139,12 @@
           handle.title = "Drag to place, or Enter to lift, arrows to choose, Enter to place, Escape to cancel";
           bindSpatialHandle(row,entry,handle);
           makeLayoutControls(row,entry);
+          const beside = make("button",row.querySelector(".paperLayoutControls"),"paperWriteBeside","Write beside");
+          beside.type = "button";
+          beside.setAttribute("aria-label","Write beside this thought");
+          beside.addEventListener("click",() => {
+            if (validSpatialRow(row,entry)) switchPaperTarget("",value.id);
+          });
         }
         target.replaceChildren(fragment);
         const retained = readLayouts(scope);
@@ -1079,9 +1161,10 @@
       later.hidden = end === ordered.length;
       writeNew.hidden = s.creating;
       if (field.dataset.paperCurrentId !== active) field.dataset.paperCurrentId = active;
+      applyBeside(requestedAnchor);
     }
     s.refreshHistory = refreshHistory;
-    function switchPaperTarget(id) {
+    function switchPaperTarget(id, besideAnchor = "") {
       if (!owns() || s.busy || s.invalid || s.appliedPending) return false;
       endLift();
       if (s.dirty) {
@@ -1110,6 +1193,7 @@
       s.creating = !id;
       earlierExtra = laterExtra = 0;
       s.context = null;
+      s.besideAnchor = !id && navigationId(besideAnchor,80) ? besideAnchor : null;
       s.creationAttempted = false;
       s.draft = next.text;
       s.dirty = false;
@@ -1264,6 +1348,12 @@
         setStatusText(result.exported ? "saved" : "no changes", result.exported ? "saved" : "");
         if (result.exported === true) rememberSavedPaperPosition(s,savedCaret);
         refreshHistory();
+        if (result.exported === true && s.besideAnchor && !s.creating) {
+          const retained = writeBesideHint(historyScope(),s.payload.id,s.besideAnchor);
+          s.besideAnchor = null;
+          refreshHistory();
+          if (!retained) setStatusText("saved — beside layout not retained on this device", "saved");
+        }
         if (closeAfter) finishClose(closeDestination);
         else if (nextAfter) {
           if (!startNextPaper() && owns()) {

@@ -261,3 +261,22 @@ body.phoneMode .detailCloseBtn {
 @media (hover: none) {
   .integratedPaper .paperLayoutControls { opacity: 1; }
 }
+
+/* Paper13: one active writing pair; DOM chronology, content and native field stay intact. */
+.integratedPaper .paperWriteBeside {
+  font: inherit; font-size: 11px; color: #526d8b; background: #fff;
+  border: 1px solid #dce4eb; border-radius: 4px; padding: 3px;
+}
+@media (min-width: 720px) {
+  .integratedPaper .paperContinuousPage[data-paper-beside="true"] {
+    display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr);
+    column-gap: clamp(18px,4vw,38px); align-items: start;
+  }
+  .integratedPaper .paperContinuousPage[data-paper-beside="true"] .paperHistory { display: contents; }
+  .integratedPaper [data-paper-pair-slot] { grid-row: var(--paper-pair-row); min-width: 0; }
+  .integratedPaper [data-paper-pair-slot="full"] { grid-column: 1 / -1; }
+  .integratedPaper [data-paper-pair-slot="anchor"] { grid-column: 1; padding-inline-start: 0; padding-block-start: 0; }
+  .integratedPaper [data-paper-pair-slot="anchor"] .paperSpatialSquare { inset-inline-start: -20px; inset-block-start: 12px; }
+  .integratedPaper [data-paper-pair-slot="anchor"] .paperChronologyThread { visibility: hidden; }
+  .integratedPaper [data-paper-pair-slot="writing"] { grid-column: 2; }
+}
