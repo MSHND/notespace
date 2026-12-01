@@ -2086,7 +2086,8 @@ async function runContinuousPaper(client,sql,pocket,baseline,reopen){
   await surface.locator('[data-paper-history-id='+JSON.stringify(oldest)+']').click();
   assert.equal(await surfaceHandle.evaluate(n=>n===document.getElementById("pocketIntegratedPaper")),true);
   assert.equal(await fieldHandle.evaluate(n=>n===document.getElementById("paperText")),true);
-  assert.equal(await field.evaluate(n=>document.activeElement===n&&n.dataset.paperCurrentId===oldest),true);
+  assert.equal(await field.evaluate(n=>document.activeElement===n),true);
+  assert.equal(await field.evaluate(n=>n.dataset.paperCurrentId),oldest);
   assert.equal(await field.inputValue(),previous.text);
   assert.deepEqual(await surface.locator("[data-paper-history-id], #paperText").evaluateAll(ns=>ns.map(n=>n.dataset.paperHistoryId||n.dataset.paperCurrentId)),all);
   assert.deepEqual(await readPaperCanon(page,pocket,true),before);
