@@ -2,6 +2,7 @@
 // Dormant production-preparation adapter. No writer, routes, credential creation or live binding.
 // All policy tables must be owned by a separate trusted role; ordinary runtime SELECT only.
 const {approval,hash}=require("../core.js");
+const {createPublicKey,verify}=require("node:crypto");
 const schema="task_stewardship_02";
 const fields=["issuer","subject","client","audience","resourceUrl"];
 const fail=()=>{throw Error("TASK_POLICY_UNVERIFIED");};
@@ -43,8 +44,9 @@ function createProductionPolicy({pool,config}){
  // Full typed payload equality, including nulls, prevents cross-task/generation/operation substitution.
  async function verifyEvidence(x){
    const {evidence,...payload}=x;
-   const r=await one("SELECT 1 FROM "+schema+".verified_evidence WHERE evidence_ref=$1 AND payload=$2::jsonb",[evidence,JSON.stringify(payload)]);
-   return !!r;
+   const r=await one("SELECT e.envelope,e.signature,k.public_key_pem FROM "+schema+".verified_evidence e JOIN "+schema+".observer_key k ON k.key_id=e.producer AND k.enabled WHERE e.evidence_ref=$1 AND e.payload=$2::jsonb AND e.envelope IS NOT NULL AND e.signature IS NOT NULL AND e.verified_at<=clock_timestamp() AND e.verified_at>clock_timestamp()-interval '10 minutes' AND $3=ANY(k.allowed_types)",[evidence,JSON.stringify(payload),payload.type]);
+   if(!r||r.envelope.evidenceRef!==evidence||hash(r.envelope.payload)!==hash(payload))return false;
+   try{const key=createPublicKey(r.public_key_pem);return key.asymmetricKeyType==="ed25519"&&verify(null,Buffer.from(hash(r.envelope),"hex"),key,Buffer.from(r.signature,"base64url"));}catch{return false;}
  }
  return Object.freeze({resolveIdentity,allowedTasks,resolveBrief,confirmOwner,isConsentCurrent,verifyEvidence});
 }
