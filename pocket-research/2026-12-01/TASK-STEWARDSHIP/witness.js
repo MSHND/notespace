@@ -19,7 +19,7 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
     await p.query(fs.readFileSync(__dirname+"/schema.sql","utf8"));
     // Fictional, ephemeral signing material generated only inside this separately approved test.
     const jose=await import("jose"),key=await jose.generateKeyPair("RS256"),issuer="https://fictional.invalid/",audience="fixture-task-stewardship",resourceUrl="https://fictional.invalid/task";
-    const config={issuer,audience,resourceUrl};const subjects=new WeakMap();
+    const config={issuer,audience,resourceUrl,jwksUrl:"https://fictional.invalid/.well-known/jwks.json"};const subjects=new WeakMap();
     const verifier=createProjectDocumentsTokenVerifier({config,verifyJwt:async(token)=>(await jose.jwtVerify(token,key.publicKey,{issuer,audience,algorithms:["RS256"]})).payload,verifiedSubjectObserver:(auth,verified)=>subjects.set(auth,verified)});
     const identities=new Map([["owner-a","owner"],["steward-a","steward"],["worker-a","worker"],["worker-b","worker"],["steward-b","steward"]]);
     const authenticate=async token=>{
