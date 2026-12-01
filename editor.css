@@ -297,3 +297,17 @@ body.phoneMode .detailCloseBtn {
 @media (max-width: 719px) {
   .integratedPaper .paperSheet[data-paper-copy-placement] { width: 100%; margin-inline-start: 0; }
 }
+
+/* Paper15: ephemeral selection and shared lift, without introducing a second editor. */
+.integratedPaper .paperSelectThought {
+  font: inherit; font-size: 11px; color: #526d8b; background: #fff;
+  border: 1px solid #dce4eb; border-radius: 4px; padding: 3px;
+}
+.integratedPaper .paperSelectThought[aria-pressed="true"] { background: #e8f1fb; color: #24548b; }
+.integratedPaper .paperSpatialRow[data-paper-selected="true"] .paperSpatialSquare::before {
+  background: #c7dbee; border-color: #526d8b;
+}
+.integratedPaper .paperSpatialRow[data-paper-selected="true"] .paperHistoryEntry {
+  outline: 1px solid #c7dbee; outline-offset: 2px;
+}
+.integratedPaper .paperSpatialRow[data-paper-selected="true"] .paperLayoutControls { opacity: 1; }

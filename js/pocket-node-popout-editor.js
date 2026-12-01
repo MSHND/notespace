@@ -892,16 +892,96 @@
       row.prepend(curve);
       drawLayout(row,defaultLayout());
     }
+    // Paper15: selection is ephemeral and restricted to currently displayed lawful rows.
+    // A group uses one common displacement in the existing bounded placement coordinates.
+    const selectedRows = new Map();
+    let selectionScope = null;
+    function showSelected(row,on) {
+      if (on) row.dataset.paperSelected = "true";
+      else row.removeAttribute("data-paper-selected");
+      row.querySelector(".paperSelectThought")?.setAttribute("aria-pressed",String(on));
+    }
+    function clearSelection() {
+      if (lifted?.group) endLift();
+      for (const row of selectedRows.keys()) showSelected(row,false);
+      selectedRows.clear();
+      selectionScope = null;
+    }
+    function groupRowCurrent(row,entry,scope) {
+      return scope && historyScope() === scope && !page.dataset.paperBeside
+        && currentSpatialRow(row,entry) && !readLayouts(scope).get(entry.dataset.paperHistoryId)?.beside;
+    }
+    function selectionCurrent(scope) {
+      return selectionScope === scope && selectedRows.size > 0
+        && [...selectedRows].every(([row,entry]) => groupRowCurrent(row,entry,scope));
+    }
+    function toggleSelection(row,entry) {
+      endLift();
+      const scope = historyScope();
+      if (selectedRows.size && !selectionCurrent(scope)) clearSelection();
+      if (!groupRowCurrent(row,entry,scope)) return;
+      if (selectedRows.has(row)) {
+        selectedRows.delete(row); showSelected(row,false);
+        if (!selectedRows.size) selectionScope = null;
+      } else {
+        if (selectedRows.size >= limitLayout) return;
+        selectionScope = scope;
+        selectedRows.set(row,entry); showSelected(row,true);
+      }
+    }
+    function groupCurrent(lift) {
+      return lift.group && selectionCurrent(lift.scope)
+        && lift.group.length === selectedRows.size
+        && lift.group.every(m => selectedRows.get(m.row) === m.entry
+          && JSON.stringify(rowLayout(m.row)) === JSON.stringify(m.original));
+    }
+    function groupDestination(lift,next) {
+      const dx = next.x-lift.original.x, dy = next.y-lift.original.y;
+      const result = lift.group.map(m => {
+        const x = m.original.x+dx, y = m.original.y+dy;
+        return {...m.original,x,y,mode:m.original.mode === "free" ? "free" : x || y ? "snap" : "flow"};
+      });
+      return result.every(validLayout) ? result : null;
+    }
+    function storeGroup(lift) {
+      if (!groupCurrent(lift) || lift.groupBlocked) return false;
+      const destinations = groupDestination(lift,lift.next);
+      if (!destinations) return false;
+      const rows = readLayouts(lift.scope);
+      for (const [i,m] of lift.group.entries()) {
+        const id = m.entry.dataset.paperHistoryId, v = destinations[i];
+        rows.delete(id);
+        if (v.mode !== "flow" || !v.thread) rows.set(id,v);
+      }
+      // No partial move or eviction of unrelated hints to fit the group.
+      if (rows.size > limitLayout) return false;
+      try {
+        if (!groupCurrent(lift) || global.localStorage.getItem(layoutKey) !== lift.raw) return false;
+        const encoded = JSON.stringify({pocketId:lift.scope,rows:Array.from(rows)});
+        global.localStorage.setItem(layoutKey,encoded);
+        if (global.localStorage.getItem(layoutKey) !== encoded) throw new Error("layout readback");
+      } catch (_error) { return false; }
+      for (const [i,m] of lift.group.entries()) drawLayout(m.row,destinations[i]);
+      return true;
+    }
     let lifted = null;
     function endLift(place = false) {
       const lift = lifted;
       if (!lift) return false;
       lifted = null;
-      if (place && !lift.copy) storeLayout(lift.row,lift.entry,lift.next);
-      lift.row.removeAttribute("data-paper-lifted");
-      lift.row.removeAttribute("data-paper-copy-lift");
-      lift.row.style.removeProperty("--paper-lift-x");
-      lift.row.style.removeProperty("--paper-lift-y");
+      if (place && !lift.copy) {
+        if (lift.group) {
+          if (!storeGroup(lift)) setStatusText("Group layout not retained.");
+        } else storeLayout(lift.row,lift.entry,lift.next);
+      }
+      for (const m of lift.group || [lift]) {
+        m.row.removeAttribute("data-paper-lifted");
+        m.row.removeAttribute("data-paper-copy-lift");
+        m.row.removeAttribute("data-paper-group-lift");
+        m.row.style.removeProperty("--paper-lift-x");
+        m.row.style.removeProperty("--paper-lift-y");
+        m.row.querySelector(".paperSpatialSquare")?.setAttribute("aria-pressed","false");
+      }
       lift.handle.setAttribute("aria-pressed","false");
       if (lift.pointer !== null && lift.handle.hasPointerCapture(lift.pointer)) {
         lift.handle.releasePointerCapture(lift.pointer);
@@ -940,7 +1020,24 @@
         field.focus({preventScroll:true}); return false;
       }
       const original = rowLayout(row);
-      lifted = {row,entry,handle,pointer,x,y,original,next:original,moved:false,copy};
+      const scope = historyScope();
+      if (selectedRows.size && !selectionCurrent(scope)) { clearSelection(); return false; }
+      const grouped = selectedRows.has(row) && selectedRows.size > 1;
+      if (grouped && copy) {
+        setStatusText("Deselect the group before copying one thought."); return false;
+      }
+      let group = null, raw = null;
+      if (grouped) {
+        group = [...selectedRows].map(([row,entry]) => ({row,entry,original:rowLayout(row)}));
+        if (!group.every(m=>validLayout(m.original))) return false;
+        try { raw = global.localStorage.getItem(layoutKey); } catch (_error) { return false; }
+      }
+      lifted = {row,entry,handle,pointer,x,y,original,next:original,moved:false,copy,scope,group,raw,groupBlocked:false};
+      if (group) for (const m of group) {
+        m.row.dataset.paperLifted = "true";
+        m.row.dataset.paperGroupLift = "true";
+        m.row.querySelector(".paperSpatialSquare").setAttribute("aria-pressed","true");
+      }
       if (copy) {
         row.dataset.paperCopyLift = "true";
         if (pointer === null) previewPlacement({...original,mode:original.mode === "free" ? "free" : "snap",
@@ -952,6 +1049,19 @@
     }
     function previewPlacement(next) {
       if (!lifted) return;
+      if (lifted.group) {
+        if (!groupCurrent(lifted)) { endLift(); clearSelection(); return; }
+        const destinations = groupDestination(lifted,next);
+        lifted.groupBlocked = !destinations;
+        if (!destinations) return;
+        lifted.next = next;
+        for (const [i,m] of lifted.group.entries()) {
+          const width = m.row.parentElement?.clientWidth || 1;
+          m.row.style.setProperty("--paper-lift-x",((destinations[i].x-m.original.x)*width/100)+"px");
+          m.row.style.setProperty("--paper-lift-y",(destinations[i].y-m.original.y)+"px");
+        }
+        return;
+      }
       lifted.next = next;
       const width = lifted.row.parentElement?.clientWidth || 1;
       lifted.row.style.setProperty("--paper-lift-x",((next.x-lifted.original.x)*width/100) + "px");
@@ -975,10 +1085,16 @@
         const v = lifted.original;
         if (Math.abs(dx) >= 24 || Math.abs(dy) >= 24) lifted.moved = true;
         if (!lifted.moved) return;
-        if (v.mode === "free") {
+        if (v.mode === "free" && (!lifted.group || lifted.group.every(m=>m.original.mode === "free"))) {
           const width = row.parentElement?.clientWidth || 1;
           previewPlacement({...v,x:bound(v.x+dx*100/width,45),y:bound(v.y+dy,160)});
         } else {
+          // A mixed group uses the snap step as a displacement, not an independently rounded target.
+          if (lifted.group) {
+            const x = v.x+(dx >= 24 ? 18 : dx <= -24 ? -18 : 0);
+            const y = v.y+Math.round(dy/32)*32;
+            previewPlacement({...v,x,y}); return;
+          }
           const x = dx >= 24 ? Math.min(36,v.x+18) : dx <= -24 ? Math.max(0,v.x-18) : v.x;
           const y = bound(v.y+Math.round(dy/32)*32,160);
           previewPlacement({...v,mode:x || y ? "snap" : "flow",x,y});
@@ -990,7 +1106,7 @@
         suppressClick = lifted.copy || lifted.moved;
         const bounds = desk.getBoundingClientRect();
         const inside = ev.clientX >= bounds.left && ev.clientX <= bounds.right && ev.clientY >= bounds.top && ev.clientY <= bounds.bottom;
-        endLift(lifted.moved && (!lifted.copy || inside));
+        endLift(lifted.moved && (!(lifted.copy || lifted.group) || inside));
       });
       for (const type of ["pointercancel","lostpointercapture"]) {
         handle.addEventListener(type,ev => {
@@ -1016,6 +1132,12 @@
         ev.preventDefault(); ev.stopPropagation();
         if (!validSpatialRow(row,entry)) return;
         const v = lifted.next, free = v.mode === "free";
+        if (lifted.group) {
+          const allFree = lifted.group.every(m=>m.original.mode === "free");
+          const x = v.x+(ev.key === "ArrowRight" ? (allFree?5:18) : ev.key === "ArrowLeft" ? -(allFree?5:18) : 0);
+          const y = v.y+(ev.key === "ArrowDown" ? (allFree?12:32) : ev.key === "ArrowUp" ? -(allFree?12:32) : 0);
+          previewPlacement({...v,x,y}); return;
+        }
         const x = bound(v.x+(ev.key === "ArrowRight" ? (free?5:18) : ev.key === "ArrowLeft" ? -(free?5:18) : 0),free?45:36);
         const y = bound(v.y+(ev.key === "ArrowDown" ? (free?12:32) : ev.key === "ArrowUp" ? -(free?12:32) : 0),160);
         previewPlacement({...v,mode:free?"free":x||y?"snap":"flow",x,y});
@@ -1133,6 +1255,7 @@
     });
     function clearHistory() {
       endLift();
+      clearSelection();
       resetBeside();
       historyBefore.replaceChildren();
       historyAfter.replaceChildren();
@@ -1191,7 +1314,8 @@
             && el.children[0]?.textContent === value.date
             && el.children[1]?.textContent === value.text;
         })) return;
-        if (lifted && target.contains(lifted.row)) endLift();
+        if (lifted && (target.contains(lifted.row) || lifted.group)) endLift();
+        clearSelection();
         const fragment = doc.createDocumentFragment();
         for (const value of entries) {
           const row = make("div",fragment,"paperSpatialRow");
@@ -1210,6 +1334,12 @@
           handle.title = "Drag to move, Control-drag to copy; Enter to lift, arrows to choose, Enter to place, Escape to cancel";
           bindSpatialHandle(row,entry,handle);
           makeLayoutControls(row,entry);
+          const select = make("button",row.querySelector(".paperLayoutControls"),"paperSelectThought","Select");
+          select.type = "button";
+          select.setAttribute("aria-label","Select thought");
+          select.setAttribute("aria-pressed","false");
+          select.title = "Select or deselect for grouped movement";
+          select.addEventListener("click",() => toggleSelection(row,entry));
           const copy = make("button",row.querySelector(".paperLayoutControls"),"paperCopyThought","Copy");
           copy.type = "button";
           copy.setAttribute("aria-label","Copy thought");
@@ -1243,6 +1373,7 @@
       if (field.dataset.paperCurrentId !== active) field.dataset.paperCurrentId = active;
       applyBeside(requestedAnchor);
       applyCopyPlacement(scope);
+      if (selectedRows.size && !selectionCurrent(scope)) clearSelection();
     }
     s.refreshHistory = refreshHistory;
     function openCopyDraft(id,placement) {
@@ -1284,6 +1415,7 @@
           next = {...next,title:"New copy",text:copy.source.text,body:copy.source.text};
         }
       }
+      clearSelection();
       // Same surface, same native textarea; only one active private draft at a time.
       // No operation, Save, change of parent or new authority follows selection alone.
       s.payload = next;
@@ -1337,6 +1469,7 @@
     const showDecision = () => {
       if (!owns() || s.busy) return;
       endLift();
+      clearSelection();
       warning.textContent = s.invalid
         ? "This former-source draft is concealed. Exiting discards the private draft."
         : s.appliedPending
@@ -1521,6 +1654,7 @@
       if (ev.key==="Escape") {
         ev.preventDefault(); ev.stopPropagation();
         if (endLift()) return;
+        if (selectedRows.size) { clearSelection(); return; }
         if (!decision.hidden) { closeDestination = defaultCloseDestination; hideDecision(); } else requestClose();
         return;
       }
