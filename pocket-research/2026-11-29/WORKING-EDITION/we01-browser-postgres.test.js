@@ -1225,9 +1225,9 @@ async function runWritingWitness(t,hosted,paper=false){
   if(paper)await runPaperWitness(browser,origin,aFresh,prf,sql,pocket,root,child,canonB);
 }
 
-async function readPaperCanon(page,pocket) {
+async function readPaperCanon(page,pocket,includeCaptureTimes=false) {
   // Independent accepted-content read, not the Save controller's cached state.
-  return page.evaluate(async (id) => {
+  return page.evaluate(async ({id,includeCaptureTimes}) => {
     await PocketSyncDeviceStore.open();
     const record = await PocketSyncDeviceStore.readPocket(id);
     const bundle = await PocketSyncCrypto.openMasterKeyBundle(record.deviceEnvelope.record,
@@ -1242,8 +1242,10 @@ async function readPaperCanon(page,pocket) {
     const value = result.document?.dataExtras?.[PocketStarlingLogicalEditShadow.WE01_CANON_KEY];
     if (!result.ok || !PocketStarlingLogicalEditShadow.validEditionMetadata(value,id))
       throw new Error("Canonical provenance missing");
-    return {head:opened.head,metadata:value,nodes:result.document.nodes.map(node=>({id:node.id,parentId:node.parentId,label:node.label,text:PocketNodeContent.readNode(node).text}))};
-  },pocket);
+    const snapshot={head:opened.head,metadata:value,nodes:result.document.nodes.map(node=>({id:node.id,parentId:node.parentId,label:node.label,text:PocketNodeContent.readNode(node).text}))};
+    if(includeCaptureTimes) snapshot.captureTimes=Object.fromEntries(result.document.nodes.map(n=>[n.id,n.paperCapturedAt||null]));
+    return snapshot;
+  },{id:pocket,includeCaptureTimes});
 }
 
 async function paperIntegratedObservation(page,phase){
@@ -2048,6 +2050,100 @@ async function runSavedPaperResume(client,prf,sql,pocket,before,nodeId){
   assert.equal(await surface.locator(".paperThought").textContent(),"New thought");
   assert.deepEqual(await readPaperCanon(page,pocket),accepted);
   assert.equal(client.responses.slice(foreignOffset).filter(x=>x.route===ROUTES.compareAndSetShadowHead).length,0);
+  assert.equal(await page.evaluate(()=>hasPocketUnsavedChanges()),false);
+  await runContinuousPaper(client,sql,pocket,accepted,reopen);
+}
+
+async function runContinuousPaper(client,sql,pocket,baseline,reopen){
+  const page=client.page;
+  const surface=page.getByRole("dialog",{name:"Paper writing surface",exact:true});
+  const field=surface.getByRole("textbox",{name:"Paper",exact:true});
+  const rows=surface.locator("[data-paper-history-id]");
+  const more=surface.getByRole("button",{name:"Earlier thoughts",exact:true});
+  const fresh=surface.getByRole("button",{name:"Write a new thought",exact:true});
+  const before=await readPaperCanon(page,pocket,true);
+  assert.deepEqual({head:before.head,metadata:before.metadata,nodes:before.nodes},baseline);
+  const dated=Object.entries(before.captureTimes).filter(([,time])=>time!==null)
+    .sort((a,b)=>Date.parse(a[1])-Date.parse(b[1])||a[0].localeCompare(b[0]));
+  assert.ok(dated.length>=3);
+  assert.ok(dated.every(([,time])=>new Date(time).toISOString()===time));
+  assert.equal(await field.inputValue(),"");
+  assert.equal(await field.evaluate(n=>document.activeElement===n),true);
+  assert.deepEqual(await rows.evaluateAll(ns=>ns.map(n=>n.dataset.paperHistoryId)),dated.slice(-2).map(([id])=>id));
+  assert.equal(await surface.locator(".paperDesk").evaluate(n=>getComputedStyle(n).overflowY),"auto");
+  assert.equal(await surface.locator(".paperContinuousPage").evaluate(n=>getComputedStyle(n.closest("dialog")).backgroundColor),"rgb(255, 255, 255)");
+  const offset=client.responses.length;
+  const surfaceHandle=await surface.elementHandle();
+  const fieldHandle=await field.elementHandle();
+  await more.click();
+  const all=await rows.evaluateAll(ns=>ns.map(n=>n.dataset.paperHistoryId));
+  assert.ok(all.length>2);
+  assert.deepEqual(all.filter(id=>before.captureTimes[id]),dated.slice(-10-2).map(([id])=>id));
+  const oldest=all.find(id=>before.captureTimes[id]);
+  assert.ok(oldest&&oldest!==dated.at(-1)[0]);
+  const previous=before.nodes.find(n=>n.id===oldest);
+  await rows.filter({hasText:previous.text||previous.label}).first().waitFor({state:"visible"});
+  await surface.locator('[data-paper-history-id='+JSON.stringify(oldest)+']').click();
+  assert.equal(await surfaceHandle.evaluate(n=>n===document.getElementById("pocketIntegratedPaper")),true);
+  assert.equal(await fieldHandle.evaluate(n=>n===document.getElementById("paperText")),true);
+  assert.equal(await field.evaluate(n=>document.activeElement===n&&n.dataset.paperCurrentId===oldest),true);
+  assert.equal(await field.inputValue(),previous.text);
+  assert.deepEqual(await surface.locator("[data-paper-history-id], #paperText").evaluateAll(ns=>ns.map(n=>n.dataset.paperHistoryId||n.dataset.paperCurrentId)),all);
+  assert.deepEqual(await readPaperCanon(page,pocket,true),before);
+  assert.equal(client.responses.slice(offset).filter(x=>x.route===ROUTES.compareAndSetShadowHead).length,0);
+  await field.press("Control+End");
+  await field.press("Enter");
+  await field.pressSequentially("Fictional continuous edit.");
+  const revised=previous.text+"\nFictional continuous edit.";
+  await fresh.click();
+  assert.equal(await field.inputValue(),revised);
+  assert.equal(await field.evaluate(n=>n.dataset.paperCurrentId),oldest);
+  assert.deepEqual(await readPaperCanon(page,pocket,true),before);
+  assert.equal(client.responses.slice(offset).filter(x=>x.route===ROUTES.compareAndSetShadowHead).length,0);
+  const saveOffset=client.responses.length;
+  await surface.getByRole("button",{name:"save",exact:true}).click();
+  await surface.locator("#paperSaveState.saved").waitFor({state:"visible",timeout:45000});
+  const calls=client.responses.slice(saveOffset).filter(x=>x.route===ROUTES.compareAndSetShadowHead);
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].response.status(),200);
+  const head=await observeRestrictedReceipt(sql,pocket,calls[0].response.request().postDataJSON());
+  const accepted=await readPaperCanon(page,pocket,true);
+  assert.equal(head.revision,before.head.revision+1);
+  assert.deepEqual(accepted.head,head);
+  assert.deepEqual(accepted.captureTimes,before.captureTimes);
+  assert.equal(accepted.nodes.length,before.nodes.length);
+  assert.deepEqual(accepted.nodes.find(n=>n.id===oldest),{...previous,text:revised});
+  const oldUnit=before.metadata.units.find(u=>u.nodeId===oldest);
+  const newUnit=accepted.metadata.units.find(u=>u.nodeId===oldest);
+  assert.equal(newUnit.unitId,oldUnit.unitId);
+  assert.notEqual(newUnit.versionId,oldUnit.versionId);
+  for(const n of before.nodes.filter(n=>n.id!==oldest)) assert.deepEqual(accepted.nodes.find(x=>x.id===n.id),n);
+  for(const u of before.metadata.units.filter(u=>u.nodeId!==oldest)) assert.deepEqual(accepted.metadata.units.find(x=>x.nodeId===u.nodeId),u);
+  assert.deepEqual(await surface.locator("[data-paper-history-id], #paperText").evaluateAll(ns=>ns.map(n=>n.dataset.paperHistoryId||n.dataset.paperCurrentId)),all);
+  await fresh.click();
+  assert.equal(await fieldHandle.evaluate(n=>n===document.getElementById("paperText")),true);
+  assert.equal(await field.inputValue(),"");
+  assert.equal(await field.evaluate(n=>document.activeElement===n),true);
+  assert.deepEqual(await rows.evaluateAll(ns=>ns.map(n=>n.dataset.paperHistoryId)),all);
+  await field.pressSequentially("Fictional uncommitted continuous draft.");
+  const switchOffset=client.responses.length;
+  await rows.first().click();
+  assert.equal(await field.inputValue(),"Fictional uncommitted continuous draft.");
+  assert.equal(await field.evaluate(n=>n.dataset.paperCurrentId),"");
+  assert.deepEqual(await readPaperCanon(page,pocket,true),accepted);
+  assert.equal(client.responses.slice(switchOffset).filter(x=>x.route===ROUTES.compareAndSetShadowHead).length,0);
+  await surface.getByRole("button",{name:"Close editor",exact:true}).click();
+  await surface.getByRole("button",{name:"Exit without saving",exact:true}).click();
+  await surface.waitFor({state:"hidden"});
+  assert.equal(await page.evaluate(()=>canShowPocketTree()),true);
+  assert.deepEqual(await readPaperCanon(page,pocket,true),accepted);
+  assert.equal(await page.evaluate(()=>hasPocketUnsavedChanges()),false);
+  const reopenOffset=client.responses.length;
+  await reopen();
+  assert.equal(await field.inputValue(),revised);
+  assert.equal(await field.evaluate(n=>n.dataset.paperCurrentId),oldest);
+  assert.deepEqual(await readPaperCanon(page,pocket,true),accepted);
+  assert.equal(client.responses.slice(reopenOffset).filter(x=>x.route===ROUTES.compareAndSetShadowHead).length,0);
   assert.equal(await page.evaluate(()=>hasPocketUnsavedChanges()),false);
 }
 

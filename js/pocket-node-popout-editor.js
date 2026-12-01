@@ -465,7 +465,13 @@
   }
   function refreshIntegratedPaperAuthority() {
     const s = integratedPaper;
-    if (!s || s.invalid || paperAuthorityCurrent(s.payload)) return;
+    if (!s || s.invalid) return;
+    if (paperAuthorityCurrent(s.payload)) {
+      // Refresh only the lawful, already retrieved presentation; never mutate Canon.
+      s.refreshHistory?.();
+      return;
+    }
+    s.clearHistory?.();
     // A forced source replacement must not leave the former source visible.
     // Preserve draft custody in memory only; no re-exposure or cross-source Save.
     s.invalid = true;
@@ -616,6 +622,11 @@
           || !contextParentCurrent(s.context)) {
         throw new Error("New thought placement refused");
       }
+      // Capture time belongs to the new thought, not to its later edits or Tree placement.
+      // Existing generic node extras travel through the same guarded insert payload.
+      const provisional = popoutTarget().getById(provisionalId);
+      if (!provisional || !paperAuthorityCurrent(s.payload)) throw new Error("Capture time source refused");
+      provisional.paperCapturedAt = new Date().toISOString();
       const committed = commitInlineEdit(provisionalId, title);
       if (!committed?.ok || committed.id !== provisionalId) throw new Error("New thought commit refused");
       // Creation is now a local operation. Never create a second thought on retry.
@@ -698,7 +709,18 @@
     let closeDestination = defaultCloseDestination;
     if (defaultCloseDestination === "filter") saveClose.title = "Save and return to Filter";
     const desk = make("div", normal, "paperDesk");
-    const field = make("textarea", desk, "paperSheet");
+    const page = make("div", desk, "paperContinuousPage");
+    const earlier = button(page, "Earlier thoughts");
+    earlier.className = "paperHistoryMore";
+    earlier.hidden = true;
+    const historyBefore = make("div", page, "paperHistory");
+    historyBefore.setAttribute("aria-label", "Previous thoughts");
+    const field = make("textarea", page, "paperSheet");
+    const historyAfter = make("div", page, "paperHistory");
+    historyAfter.setAttribute("aria-label", "Later thoughts");
+    const writeNew = button(page, "Write a new thought");
+    writeNew.className = "paperWriteNew";
+    writeNew.hidden = true;
     field.id = "paperText";
     field.setAttribute("aria-label", "Paper");
     field.setAttribute("spellcheck", "true");
@@ -719,6 +741,116 @@
     const s = { payload: { ...payload }, dialog, field, label, save, saveClose, saveNew, status, warning, decisionSave, discard,
       draft: payload.text, dirty: false, busy: false, invalid: false, appliedPending: false, creating, context, creationAttempted: false };
     const owns = () => integratedPaper === s && dialog.isConnected && dialog.open;
+    let historyLimit = 2;
+    const captureTime = node => {
+      const raw = node?.paperCapturedAt;
+      if (typeof raw !== "string" || raw.length !== 24) return null;
+      const time = Date.parse(raw);
+      return Number.isSafeInteger(time) && new Date(time).toISOString() === raw ? time : null;
+    };
+    // Only the existing complete, clean, current authorised owner projection is used.
+    // No additional fetch, plaintext storage, hidden dependency lookup or authority grant.
+    function historyScope() {
+      return owns() && !s.invalid && !s.busy && !s.appliedPending
+        ? paperNavigationScope(s.payload) : null;
+    }
+    function clearHistory() {
+      historyBefore.replaceChildren();
+      historyAfter.replaceChildren();
+      earlier.hidden = true;
+      writeNew.hidden = true;
+      field.removeAttribute("data-paper-current-id");
+    }
+    s.clearHistory = clearHistory;
+    function refreshHistory() {
+      const scope = historyScope();
+      if (!scope) { clearHistory(); return; }
+      // Unknown legacy entry times are deliberately not inferred from updatedAt or sibling order.
+      // They appear before the dated sequence in a deterministic, explicitly undated group.
+      const candidates = state.nodes.filter(node => node && navigationId(node.id,80)
+        && !isManagedSystemBucketNode(node) && typeof node.updatedAt === "string");
+      const ordered = candidates.map(node => ({node,time:captureTime(node)}))
+        .sort((a,b) => (a.time === null ? -Infinity : a.time) - (b.time === null ? -Infinity : b.time)
+          || a.node.id.localeCompare(b.node.id));
+      const active = s.creating ? "" : s.payload.id;
+      const activeIndex = ordered.findIndex(entry => entry.node.id === active);
+      const start = Math.min(Math.max(0,ordered.length-historyLimit-(active ? 1 : 0)),
+        activeIndex < 0 ? ordered.length : activeIndex);
+      historyBefore.replaceChildren();
+      historyAfter.replaceChildren();
+      earlier.hidden = start === 0;
+      writeNew.hidden = s.creating;
+      field.dataset.paperCurrentId = active;
+      for (let i=start;i<ordered.length;i++) {
+        const {node,time}=ordered[i];
+        if (node.id === active) continue;
+        // Re-resolve each displayed node at the same current scope before reading text.
+        if (historyScope() !== scope || popoutTarget().getById(node.id) !== node) {
+          clearHistory(); return;
+        }
+        const payload = popoutModel().buildPayload(node);
+        if (payload.readOnly || !["v2","details"].includes(payload.contentKind)
+            || !payload.originalUpdatedAt || validateSourceIdentity(payload)) continue;
+        const target = activeIndex >= 0 && i > activeIndex ? historyAfter : historyBefore;
+        const entry = make("button",target,"paperHistoryEntry");
+        entry.type = "button";
+        entry.dataset.paperHistoryId = node.id;
+        const stamp = make("span",entry,"paperHistoryDate",
+          time === null ? "Entry time unavailable" : new Date(time).toLocaleDateString());
+        const copy = make("span",entry,"paperHistoryText",payload.text || payload.title);
+        entry.setAttribute("aria-label", "Edit earlier thought: " + payload.title);
+        entry.addEventListener("click",() => switchPaperTarget(node.id));
+      }
+    }
+    s.refreshHistory = refreshHistory;
+    function switchPaperTarget(id) {
+      if (!owns() || s.busy || s.invalid || s.appliedPending) return false;
+      if (s.dirty) {
+        setStatusText("Save or discard the current draft before changing thoughts.");
+        field.focus({preventScroll:true});
+        return false;
+      }
+      const scope = historyScope();
+      if (!scope) return false;
+      let next;
+      if (id) {
+        const node = popoutTarget().getById(id);
+        if (!node || isManagedSystemBucketNode(node)) return false;
+        next = popoutModel().buildPayload(node);
+        if (next.readOnly || !["v2","details"].includes(next.contentKind)
+            || !next.originalUpdatedAt || validateSourceIdentity(next)
+            || paperNavigationScope(next) !== scope) return false;
+      } else {
+        const identity = global.capturePocketEditorSourceIdentity();
+        next = {...sourceIdentityFromPayload(identity),title:"New thought",text:"",body:""};
+        if (!blankCaptureCurrent(next) || paperNavigationScope(next) !== scope) return false;
+      }
+      // Same surface, same native textarea; only one active private draft at a time.
+      // No operation, Save, change of parent or new authority follows selection alone.
+      s.payload = next;
+      s.creating = !id;
+      s.context = null;
+      s.creationAttempted = false;
+      s.draft = next.text;
+      s.dirty = false;
+      field.value = next.text;
+      label.textContent = next.title;
+      label.title = next.path || next.title;
+      saveNew.title = "Save this thought and begin a fresh Paper";
+      setStatusText("");
+      refreshHistory();
+      field.focus({preventScroll:true});
+      field.setSelectionRange(field.value.length,field.value.length);
+      field.scrollIntoView({block:"nearest"});
+      return true;
+    }
+    earlier.addEventListener("click",() => {
+      if (!historyScope()) return;
+      historyLimit += 10;
+      refreshHistory();
+      if (earlier.hidden) historyBefore.querySelector("button")?.focus({preventScroll:true});
+    });
+    writeNew.addEventListener("click",() => switchPaperTarget(""));
     const setStatusText = (message, kind = "") => {
       status.className = "paperStatus" + (kind ? " " + kind : "");
       status.textContent = message;
@@ -753,6 +885,7 @@
       s.dirty = false;
       s.draft = "";
       s.field.value = "";
+      clearHistory();
       // Native dialog closing restores its invoker's focus. Keep Paper ownership
       // until that handoff is finished, then apply the authorised destination.
       dialog.close();
@@ -804,6 +937,7 @@
       hideDecision();
       const savedCaret = field.selectionEnd;
       s.busy = true;
+      clearHistory();
       s.draft = field.value;
       field.readOnly = true;
       save.disabled = saveClose.disabled = saveNew.disabled = close.disabled = filter.disabled = true;
@@ -836,6 +970,7 @@
         s.appliedPending = false;
         setStatusText(result.exported ? "saved" : "no changes", result.exported ? "saved" : "");
         if (result.exported === true) rememberSavedPaperPosition(s,savedCaret);
+        refreshHistory();
         if (closeAfter) finishClose(closeDestination);
         else if (nextAfter) {
           if (!startNextPaper() && owns()) {
@@ -925,7 +1060,9 @@
       if (!owns() || !paperAuthorityCurrent(s.payload)) throw new Error("Paper opening refused");
       field.readOnly = false;
       save.disabled = saveClose.disabled = saveNew.disabled = false;
+      refreshHistory();
       field.focus({preventScroll:true});
+      field.scrollIntoView({block:"nearest"});
       if (Number.isSafeInteger(options.restoreCaret) && options.restoreCaret >= 0) {
         const caret = Math.min(options.restoreCaret,field.value.length);
         field.setSelectionRange(caret,caret);

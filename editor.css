@@ -142,3 +142,46 @@ body.phoneMode .detailCloseBtn {
   border-radius: 12px; padding: 24px; display: grid; gap: 12px;
   background: #fff; box-shadow: 0 4px 14px rgba(38,52,72,.12);
 }
+
+/* Paper 09: the same guarded editor is a quiet continuous page, not a card on a desk. */
+.integratedPaper, .integratedPaper::backdrop { background: #fff; }
+.integratedPaper .paperToolbar {
+  padding: 8px clamp(14px, 4vw, 36px); background: #fff; border-bottom: 1px solid #edf0f3;
+}
+.integratedPaper .paperToolbar .paperButton {
+  background: transparent; border-color: transparent; color: #526071; box-shadow: none;
+}
+.integratedPaper .paperToolbar .paperButton:hover,
+.integratedPaper .paperToolbar .paperButton:focus-visible { background: #eef4fb; color: #24548b; }
+.integratedPaper .paperDesk { display: block; padding: 0; overflow-y: auto; }
+.integratedPaper .paperContinuousPage {
+  width: min(100%, 780px); margin: 0 auto;
+  padding: clamp(24px, 5vw, 56px) clamp(20px, 6vw, 56px) 64px; box-sizing: border-box;
+}
+.integratedPaper .paperSheet {
+  display: block; width: 100%; max-width: none; height: auto; min-height: max(180px, 30dvh);
+  field-sizing: content; padding: 12px 0; border: 0; border-radius: 0; box-shadow: none;
+  background: #fff; font-size: 17px; line-height: 1.65; color: #182334;
+}
+.integratedPaper .paperSheet:focus-visible { outline: none; }
+.integratedPaper .paperSheet::placeholder { color: #8994a0; }
+.integratedPaper .paperHistoryEntry {
+  display: block; width: 100%; padding: 13px 0; margin: 0 0 6px;
+  text-align: left; border: 0; border-bottom: 1px solid #edf0f3; background: transparent;
+  color: #4b5665; cursor: text; font: inherit;
+}
+.integratedPaper .paperHistoryDate {
+  display: block; font-size: 12px; color: #6d7886; margin-bottom: 5px;
+}
+.integratedPaper .paperHistoryText {
+  display: block; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.65; font-size: 17px;
+}
+.integratedPaper .paperHistoryEntry:hover, .integratedPaper .paperHistoryEntry:focus-visible {
+  color: #182334; outline: 2px solid #c7dbee; outline-offset: 3px;
+}
+.integratedPaper .paperHistoryMore, .integratedPaper .paperWriteNew {
+  display: block; padding: 9px 0; border: 0; background: transparent; color: #526d8b;
+  text-align: left; font: inherit; font-size: 13px; cursor: pointer;
+}
+.integratedPaper .paperHistoryMore { margin-bottom: 12px; }
+.integratedPaper .paperWriteNew { margin-top: 18px; }
