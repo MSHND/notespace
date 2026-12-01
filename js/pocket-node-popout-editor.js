@@ -770,16 +770,118 @@
       return owns() && !s.invalid && !s.busy && !s.appliedPending
         ? paperNavigationScope(s.payload) : null;
     }
-    // Spatial Paper is presentation only: move the existing lawful history row,
-    // never clone its text, change Canon, or retain layout beyond this rendered group.
+    // Device-local spatial presentation only. No content cache, canonical
+    // mutation, hidden-neighbour reference, authority grant or sync promise.
+    const layoutKey = "pocket.paper.layout.v1";
+    const limitLayout = 128;
+    const bound = (n,max) => Math.max(0,Math.min(max,Math.round(n)));
+    const defaultLayout = () => ({mode:"flow",x:0,y:0,thread:true});
+    function validLayout(v) {
+      return v && typeof v === "object" && Object.keys(v).length === 4
+        && ["flow","snap","free"].includes(v.mode)
+        && Number.isInteger(v.x) && v.x >= 0 && v.x <= 45
+        && Number.isInteger(v.y) && v.y >= 0 && v.y <= 160
+        && typeof v.thread === "boolean"
+        && (v.mode !== "flow" || (!v.x && !v.y))
+        && (v.mode !== "snap" || ([0,18,36].includes(v.x) && [0,32,64,96,128,160].includes(v.y)));
+    }
+    function readLayouts(scope) {
+      try {
+        const raw = global.localStorage.getItem(layoutKey);
+        const p = typeof raw === "string" && raw.length <= 32768 ? JSON.parse(raw) : null;
+        if (!p || p.pocketId !== scope || !Array.isArray(p.rows) || p.rows.length > limitLayout) return new Map();
+        return new Map(p.rows.filter(v => Array.isArray(v) && v.length === 2
+          && navigationId(v[0],80) && validLayout(v[1])));
+      } catch (_error) { return new Map(); }
+    }
+    function rowLayout(row) {
+      return {mode:row.dataset.paperMode || "flow",x:Number(row.dataset.paperX || 0),
+        y:Number(row.dataset.paperY || 0),thread:row.dataset.paperThread !== "false"};
+    }
+    function drawLayout(row,v) {
+      row.dataset.paperMode = v.mode;
+      row.dataset.paperPlacement = v.mode === "flow" ? "flow" : "side";
+      row.dataset.paperX = String(v.x);
+      row.dataset.paperY = String(v.y);
+      row.dataset.paperThread = String(v.thread);
+      row.style.setProperty("--paper-place-x",v.x + "%");
+      row.style.setProperty("--paper-place-y",v.y + "px");
+      row.querySelector(".paperLayoutMode").value = v.mode;
+      const thread = row.querySelector(".paperLayoutThread");
+      thread.setAttribute("aria-pressed",String(v.thread));
+      thread.textContent = v.thread ? "Hide thread" : "Show thread";
+      thread.disabled = v.mode === "flow";
+      const curve = row.querySelector(".paperChronologyThread");
+      curve.style.display = v.mode !== "flow" && v.thread && (v.x || v.y) ? "block" : "none";
+      curve.style.width = "calc(" + v.x + "% + 8px)";
+      curve.style.height = (v.y + 24) + "px";
+    }
+    function storeLayout(row,entry,v) {
+      const scope = historyScope();
+      if (!scope || !validLayout(v) || !currentSpatialRow(row,entry)) return false;
+      const id = entry.dataset.paperHistoryId;
+      if (!navigationId(id,80)) return false;
+      const rows = readLayouts(scope);
+      rows.delete(id);
+      if (v.mode !== "flow" || !v.thread) rows.set(id,v);
+      while (rows.size > limitLayout) rows.delete(rows.keys().next().value);
+      try {
+        if (historyScope() !== scope || !currentSpatialRow(row,entry)) return false;
+        const encoded = JSON.stringify({pocketId:scope,rows:Array.from(rows)});
+        global.localStorage.setItem(layoutKey,encoded);
+        if (global.localStorage.getItem(layoutKey) !== encoded) throw new Error("layout readback");
+      } catch (_error) {
+        setStatusText("Layout not retained on this device.");
+        return false;
+      }
+      drawLayout(row,v);
+      return true;
+    }
+    function makeLayoutControls(row,entry) {
+      const controls = make("div",row,"paperLayoutControls");
+      const mode = make("select",controls,"paperLayoutMode");
+      mode.setAttribute("aria-label","Placement mode");
+      for (const name of ["Flow","Snap","Free"]) make("option",mode,"",name).value = name.toLowerCase();
+      const thread = make("button",controls,"paperLayoutThread","Hide thread");
+      thread.type = "button";
+      thread.setAttribute("aria-label","Chronology thread");
+      mode.addEventListener("change",() => {
+        const requested = mode.value, original = rowLayout(row);
+        endLift();
+        if (!validSpatialRow(row,entry)) return;
+        const v = requested === "flow" ? {...original,mode:"flow",x:0,y:0}
+          : requested === "snap" ? {...original,mode:"snap",x:18,y:0}
+          : {...original,mode:"free",x:original.x || 18,y:original.y};
+        if (!storeLayout(row,entry,v)) drawLayout(row,original);
+      });
+      thread.addEventListener("click",() => {
+        endLift();
+        if (!validSpatialRow(row,entry)) return;
+        const v = rowLayout(row);
+        storeLayout(row,entry,{...v,thread:!v.thread});
+      });
+      const ns = "http://www.w3.org/2000/svg";
+      const curve = doc.createElementNS(ns,"svg");
+      curve.setAttribute("class","paperChronologyThread");
+      curve.setAttribute("viewBox","0 0 100 100");
+      curve.setAttribute("preserveAspectRatio","none");
+      curve.setAttribute("aria-hidden","true");
+      const path = doc.createElementNS(ns,"path");
+      path.setAttribute("d","M 2 5 C 38 5, 62 82, 98 95");
+      path.setAttribute("vector-effect","non-scaling-stroke");
+      curve.appendChild(path);
+      row.prepend(curve);
+      drawLayout(row,defaultLayout());
+    }
     let lifted = null;
     function endLift(place = false) {
       const lift = lifted;
       if (!lift) return false;
       lifted = null;
-      if (place) lift.row.dataset.paperPlacement = lift.next;
+      if (place) storeLayout(lift.row,lift.entry,lift.next);
       lift.row.removeAttribute("data-paper-lifted");
       lift.row.style.removeProperty("--paper-lift-x");
+      lift.row.style.removeProperty("--paper-lift-y");
       lift.handle.setAttribute("aria-pressed","false");
       if (lift.pointer !== null && lift.handle.hasPointerCapture(lift.pointer)) {
         lift.handle.releasePointerCapture(lift.pointer);
@@ -807,11 +909,11 @@
       refreshIntegratedPaperAuthority();
       return false;
     }
-    function beginLift(row, entry, handle, pointer = null, x = 0) {
+    function beginLift(row, entry, handle, pointer = null, x = 0, y = 0) {
       if (!validSpatialRow(row,entry)) return false;
       endLift();
-      const original = row.dataset.paperPlacement;
-      lifted = {row,entry,handle,pointer,x,original,next:original,moved:false};
+      const original = rowLayout(row);
+      lifted = {row,entry,handle,pointer,x,y,original,next:original,moved:false};
       row.dataset.paperLifted = "true";
       handle.setAttribute("aria-pressed","true");
       return true;
@@ -819,8 +921,9 @@
     function previewPlacement(next) {
       if (!lifted) return;
       lifted.next = next;
-      const delta = next === lifted.original ? 0 : next === "side" ? 48 : -48;
-      lifted.row.style.setProperty("--paper-lift-x",delta + "px");
+      const width = lifted.row.parentElement?.clientWidth || 1;
+      lifted.row.style.setProperty("--paper-lift-x",((next.x-lifted.original.x)*width/100) + "px");
+      lifted.row.style.setProperty("--paper-lift-y",(next.y-lifted.original.y) + "px");
     }
     function bindSpatialHandle(row,entry,handle) {
       let suppressClick = false;
@@ -828,16 +931,25 @@
         if (!ev.isPrimary || ev.button !== 0 || ev.ctrlKey || ev.metaKey || ev.altKey || ev.shiftKey) return;
         suppressClick = false;
         ev.preventDefault();
-        if (!beginLift(row,entry,handle,ev.pointerId,ev.clientX)) return;
+        if (!beginLift(row,entry,handle,ev.pointerId,ev.clientX,ev.clientY)) return;
         try { handle.setPointerCapture(ev.pointerId); }
         catch (_error) { endLift(); }
       });
       handle.addEventListener("pointermove",ev => {
         if (lifted?.handle !== handle || lifted.pointer !== ev.pointerId) return;
         if (!validSpatialRow(row,entry)) return;
-        const dx = ev.clientX-lifted.x;
-        if (Math.abs(dx) >= 24) lifted.moved = true;
-        previewPlacement(dx >= 24 ? "side" : dx <= -24 ? "flow" : lifted.original);
+        const dx = ev.clientX-lifted.x, dy = ev.clientY-lifted.y;
+        const v = lifted.original;
+        if (Math.abs(dx) >= 24 || Math.abs(dy) >= 24) lifted.moved = true;
+        if (!lifted.moved) return;
+        if (v.mode === "free") {
+          const width = row.parentElement?.clientWidth || 1;
+          previewPlacement({...v,x:bound(v.x+dx*100/width,45),y:bound(v.y+dy,160)});
+        } else {
+          const x = dx >= 24 ? Math.min(36,v.x+18) : dx <= -24 ? Math.max(0,v.x-18) : v.x;
+          const y = bound(v.y+Math.round(dy/32)*32,160);
+          previewPlacement({...v,mode:x || y ? "snap" : "flow",x,y});
+        }
       });
       handle.addEventListener("pointerup",ev => {
         if (lifted?.handle !== handle || lifted.pointer !== ev.pointerId) return;
@@ -864,9 +976,13 @@
       });
       handle.addEventListener("keydown",ev => {
         if (lifted?.handle !== handle || lifted.pointer !== null
-            || !["ArrowLeft","ArrowRight"].includes(ev.key)) return;
+            || !["ArrowLeft","ArrowRight","ArrowUp","ArrowDown"].includes(ev.key)) return;
         ev.preventDefault(); ev.stopPropagation();
-        if (validSpatialRow(row,entry)) previewPlacement(ev.key === "ArrowRight" ? "side" : "flow");
+        if (!validSpatialRow(row,entry)) return;
+        const v = lifted.next, free = v.mode === "free";
+        const x = bound(v.x+(ev.key === "ArrowRight" ? (free?5:18) : ev.key === "ArrowLeft" ? -(free?5:18) : 0),free?45:36);
+        const y = bound(v.y+(ev.key === "ArrowDown" ? (free?12:32) : ev.key === "ArrowUp" ? -(free?12:32) : 0),160);
+        previewPlacement({...v,mode:free?"free":x||y?"snap":"flow",x,y});
       });
       handle.addEventListener("blur",() => {
         if (lifted?.handle === handle && lifted.pointer === null) endLift();
@@ -944,10 +1060,18 @@
           handle.type = "button";
           handle.setAttribute("aria-label","Lift thought");
           handle.setAttribute("aria-pressed","false");
-          handle.title = "Drag sideways to place, or Enter to lift, arrows to choose, Enter to place, Escape to cancel";
+          handle.title = "Drag to place, or Enter to lift, arrows to choose, Enter to place, Escape to cancel";
           bindSpatialHandle(row,entry,handle);
+          makeLayoutControls(row,entry);
         }
         target.replaceChildren(fragment);
+        const retained = readLayouts(scope);
+        for (const row of target.children) {
+          const entry = row.querySelector(".paperHistoryEntry");
+          if (!entry || !currentSpatialRow(row,entry)) continue;
+          const v = retained.get(entry.dataset.paperHistoryId);
+          if (v) drawLayout(row,v);
+        }
       }
       reconcile(historyBefore,before);
       reconcile(historyAfter,after);
