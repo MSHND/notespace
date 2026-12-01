@@ -276,6 +276,8 @@ function createSyncServerApplication(configuration) {
   }
 
   const application = {handle, preflight, close};
+  if (!config.workingEditionPolicy) Object.defineProperty(application, "resolveTaskOwnerSession",
+    {value: core.resolveTaskOwnerSession});
   if (config.workingEditionPolicy) Object.defineProperty(application, "withdrawWorkingEdition",
     {value: core.withdrawWorkingEdition});
   return Object.freeze(application);

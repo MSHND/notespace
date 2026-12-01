@@ -4350,6 +4350,17 @@ function createServiceCore(input) {
     compareAndSetShadowHead,
   };
   Object.defineProperty(core, "withdrawWorkingEdition", {value: withdrawWorkingEdition});
+  // Trusted in-process task owner session lookup only, never an HTTP route.
+  Object.defineProperty(core, "resolveTaskOwnerSession", {value: async function(sessionId) {
+    if (we01Policy) throw serviceError("service-authorisation-failed", 403);
+    identifier(sessionId);
+    return transact("readonly", async transaction => {
+      const {session, account, credential} = await authoriseSession(transaction, sessionId, clockMilliseconds());
+      if (credential.status !== "active" || Date.parse(session.expiresAt) <= clockMilliseconds())
+        throw serviceError("service-authorisation-failed", 403);
+      return account.accountId;
+    });
+  }});
   return Object.freeze(core);
 }
 
