@@ -3,13 +3,7 @@
 CREATE ROLE task_stewardship_enrollment_producer NOLOGIN;
 -- Permit is provisioned by an independently authorised admin, never by the runtime/producer.
 CREATE TABLE task_stewardship_02.owner_enrollment_permit(
- id uuid PRIMARY KEY, owner text NOT NULL, account_digest text NOT NULL CHECK(account_digest ~ '^[0-9a-f]{64}
-GRANT USAGE ON SCHEMA task_stewardship_02 TO task_stewardship_enrollment_producer;
-GRANT SELECT,INSERT ON task_stewardship_02.owner_credential TO task_stewardship_enrollment_producer;
--- No UPDATE/DELETE/TRUNCATE or other table privileges. Existing policy_serial trigger retained.
--- Independently review actual effective grants, membership and login; revoke enrollment login
--- access after the one ceremony and independently verify durable readback. No replacement path.
-),
+ id uuid PRIMARY KEY, owner text NOT NULL, account_digest text NOT NULL CHECK(account_digest ~ '^[0-9a-f]{64}$'),
  expires_at timestamptz NOT NULL, used_at timestamptz,
  CHECK(used_at IS NULL OR used_at<=expires_at)
 );

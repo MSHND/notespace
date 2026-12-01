@@ -111,10 +111,14 @@ const check=()=>checks++;
   const pair=crypto.generateKeyPairSync("ec",{namedCurve:"prime256v1"}),jwk=pair.publicKey.export({format:"jwk"}),id=crypto.randomBytes(32).toString("base64url");
   const cose=Buffer.concat([Buffer.from([0xa5,0x01,0x02,0x03,0x26,0x20,0x01,0x21,0x58,0x20]),Buffer.from(jwk.x,"base64url"),Buffer.from([0x22,0x58,0x20]),Buffer.from(jwk.y,"base64url")]);
   // Enrol through the actual WebAuthn verifier rather than fixture pre-inserting the credential.
+  phase="enrollment-schema";
   await admin.query(read("enrollment-privileges.sql"));
+  phase="enrollment-login";
   const enrollment=await login("fictional_enrollment","task_stewardship_enrollment_producer");
+  phase="enrollment-privileges";
   await assert.rejects(enrollment.query("UPDATE "+S+".owner_credential SET enabled=false"),e=>e.code==="42501");
   await assert.rejects(owner.query("INSERT INTO "+S+".owner_credential(owner,credential_id,public_key,sign_count,enabled) VALUES('forbidden','forbidden',decode('00','hex'),0,true)"),e=>e.code==="42501");
+  phase="real-runtime-http";
   const jose=await import("jose"),rsa=await jose.generateKeyPair("RS256"),pub={...await jose.exportJWK(rsa.publicKey),kid:"fictional-binding",alg:"RS256",use:"sig"};
   const origin="https://fictional.invalid",rpID="fictional.invalid",issuer=origin+"/",audience="fictional-task-binding";
   const sid="a".repeat(43),account="b".repeat(43);let active=true,ownerHttp=null;
@@ -249,4 +253,4 @@ const check=()=>checks++;
   }finally{globalThis.fetch=originalFetch;}
   check();console.log("TASK_STEWARDSHIP_ACTIVATION_PREPARATION_WITNESS=PASS checks="+checks);
  }finally{if(server){server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}if(rt)await rt.close();await Promise.allSettled(pools.map(p=>p.end()));await admin.end();}
-})().catch(e=>{console.error("TASK_STEWARDSHIP_ACTIVATION_PREPARATION_WITNESS=FAIL",JSON.stringify({phase,checks,code:typeof e.code==="string"&&/^[A-Z0-9_]{1,50}$/.test(e.code)?e.code:"unclassified"}));process.exitCode=1;});
+})().catch(e=>{console.error("TASK_STEWARDSHIP_ACTIVATION_PREPARATION_WITNESS=FAIL",JSON.stringify({phase,checks,code:typeof e.code==="string"&&/^[A-Z0-9_]{1,50}$/.test(e.code)?e.code:"unclassified",sqlPosition:typeof e.position==="string"&&/^[1-9][0-9]{0,7}$/.test(e.position)?Number(e.position):null}));process.exitCode=1;});
