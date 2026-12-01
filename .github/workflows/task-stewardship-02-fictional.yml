@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   witness:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/research/task-stewardship-02-20261201' && github.event.head_commit.message == 'TASK-STEWARDSHIP-02-G2-RUN-ONCE' && github.run_attempt == 1
+    if: github.event_name == 'push' && github.ref == 'refs/heads/research/task-stewardship-02-20261201' && github.event.head_commit.message == 'TASK-STEWARDSHIP-02-G4-RUN-ONCE' && github.run_attempt == 1
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
@@ -24,10 +24,10 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = '${{ github.sha }}'
-          test "$(git rev-parse HEAD^)" = '78de3a71fe5919c797fa69266555e41ade8ed1df'
+          test "$(git rev-parse HEAD^)" = '0b77d30779688b7f2bedcae5cc6e0fde77c09c25'
           test "$(git rev-parse --is-shallow-repository)" = false
           test -z "$(git status --porcelain)"
-          test "$(git diff --name-only 78de3a71fe5919c797fa69266555e41ade8ed1df HEAD | sort)" = '.github/workflows/task-stewardship-02-fictional.yml'
+          test "$(git diff --name-only 0b77d30779688b7f2bedcae5cc6e0fde77c09c25 HEAD | sort)" = '.github/workflows/task-stewardship-02-fictional.yml'
           p=pocket-research/2026-12-01/TASK-STEWARDSHIP
           test "$(git hash-object "$p/schema.sql")" = 701f70d936d6559ec3890cf271d976152d3de187
           test "$(git hash-object "$p/core.js")" = 17cafb59f5cc314bd44f4c1e0a07029b778cc15c
@@ -39,7 +39,7 @@ jobs:
           test "$(git hash-object pocket-research/2026-12-01/TASK-STEWARDSHIP-02/surface.js)" = 549192d8b49e0520ab1dae42886dbe535e4c394d
           test "$(git hash-object pocket-research/2026-12-01/TASK-STEWARDSHIP-02/migration.js)" = 91a85f2cfc312641cb79ab94823af7edcbb84758
           test "$(git hash-object pocket-research/2026-12-01/TASK-STEWARDSHIP-02/migration-fixture.sql)" = e2222bf0242238a7fa21e15c24b05b86939649ea
-          test "$(git hash-object pocket-research/2026-12-01/TASK-STEWARDSHIP-02/witness.js)" = 827af38ceedb07b0413d2e5dcda0840aa2a59b9b
+          test "$(git hash-object pocket-research/2026-12-01/TASK-STEWARDSHIP-02/witness.js)" = 94595feca3078450284efc940b096850403c60e2
           test "$(git hash-object pocket-research/2026-12-01/TASK-STEWARDSHIP-02/README.md)" = 1187ad806df16a9e67e26b20bdf1c8afbb16da87
           test "$(git hash-object sync-service/pocket-project-documents-application.js)" = 5cd7cb5dc2efe0906611dbebdf7a52c5f595c5b6
           test "$(git hash-object sync-service/pocket-project-documents-mcp.js)" = f6470496756dfdfc482197fac34184d0a4736828
