@@ -494,7 +494,7 @@
       if (!fictionalPreview || busy || discovering || !overlay.hidden
           || owner()?.ownerKind !== "synced" || global.canShowPocketTree?.() !== true
           || global.canModifyPocket?.() !== true) return false;
-      try { return global.PocketNodePopoutEditor?.openBlankPaper?.() === true; }
+      try { return global.PocketNodePopoutEditor?.openLastSavedPaper?.() === true; }
       catch (_error) { return false; }
     }
     function handleOwnerlessContinueResult(result, activationId) {

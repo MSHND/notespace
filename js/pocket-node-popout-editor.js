@@ -497,6 +497,72 @@
     return openIntegratedPaper({ ...sourceIdentityFromPayload(identity),
       title: "New thought", text: "", body: "" }, { creating: true });
   }
+  // Device-local presentation hint only. It is never a content cache or authority.
+  const PAPER_NAVIGATION_KEY = "pocket.paper.navigation.v1";
+  const navigationId = (value, max) => typeof value === "string"
+    && value.length > 0 && value.length <= max && /^[A-Za-z0-9_-]+$/.test(value);
+  function paperNavigationScope(payload) {
+    try {
+      if (typeof workingEditionPaperPreview !== "function" || !workingEditionPaperPreview()
+          || !blankCaptureCurrent(payload)) return null;
+      const boundary = global.PocketOwnerSaveBoundary;
+      const session = boundary?.captureOwnerSaveSession?.();
+      const id = session?.controllerSession?.syncedPocketId;
+      if (session?.ownerKind !== "synced" || !navigationId(id,120)
+          || boundary.isOwnerSaveSessionCurrent(session) !== true) return null;
+      return id;
+    } catch (_error) { return null; }
+  }
+  function rememberSavedPaperPosition(s, caret) {
+    // Only called after truthful successful persistent Save and clean settlement.
+    try {
+      if (s.creating || s.dirty || s.busy || s.invalid || s.appliedPending
+          || !navigationId(s.payload.id,80)) return;
+      const scope = paperNavigationScope(s.payload);
+      if (!scope) return;
+      const node = popoutTarget().getById(s.payload.id);
+      if (!node || isManagedSystemBucketNode(node)) return;
+      const current = popoutModel().buildPayload(node);
+      const versionTime = Date.parse(current.originalUpdatedAt);
+      if (current.id !== s.payload.id || validateSourceIdentity(current)
+          || current.readOnly || current.text !== s.field.value
+          || !Number.isSafeInteger(versionTime) || !Number.isSafeInteger(caret)
+          || caret < 0 || caret > current.text.length) return;
+      // Fixed shape: one opaque Pocket id, opaque node id, revision time, caret.
+      // No title, body, path, search, draft, credentials or source file name.
+      global.localStorage.setItem(PAPER_NAVIGATION_KEY,
+        JSON.stringify({pocketId:scope,nodeId:current.id,versionTime,caret}));
+    } catch (_error) { /* Navigation storage is optional; never change Save result. */ }
+  }
+  function openLastSavedPaper() {
+    if (integratedPaper || typeof global.capturePocketEditorSourceIdentity !== "function") return false;
+    const identity = sourceIdentityFromPayload(global.capturePocketEditorSourceIdentity());
+    const scope = paperNavigationScope(identity);
+    if (!scope) return false;
+    try {
+      const raw = global.localStorage.getItem(PAPER_NAVIGATION_KEY);
+      const hint = typeof raw === "string" && raw.length <= 512 ? JSON.parse(raw) : null;
+      if (hint && typeof hint === "object" && !Array.isArray(hint)
+          && Object.keys(hint).length === 4 && hint.pocketId === scope
+          && navigationId(hint.nodeId,80) && Number.isSafeInteger(hint.versionTime)
+          && Number.isSafeInteger(hint.caret) && hint.caret >= 0) {
+        const node = popoutTarget().getById(hint.nodeId);
+        if (node && node.id === hint.nodeId && !isManagedSystemBucketNode(node)) {
+          const current = popoutModel().buildPayload(node);
+          if (!current.readOnly && ["v2","details"].includes(current.contentKind)
+              && typeof current.text === "string" && current.originalUpdatedAt
+              && !validateSourceIdentity(current) && paperNavigationScope(current) === scope) {
+            // A changed version is lawful current content, but its old caret
+            // has no proven correspondence. Land at the end instead.
+            const caret = Date.parse(current.originalUpdatedAt) === hint.versionTime
+              ? Math.min(hint.caret,current.text.length) : current.text.length;
+            if (openIntegratedPaper(current,{restoreCaret:caret})) return true;
+          }
+        }
+      }
+    } catch (_error) { /* Missing, malformed, unavailable or blocked hint. */ }
+    return openBlankPaper();
+  }
   // Context is an explicit current node selection, never a query or selectedId fallback.
   function capturePaperContext(parentId) {
     const node = popoutTarget().getById(parentId);
@@ -736,6 +802,7 @@
         return;
       }
       hideDecision();
+      const savedCaret = field.selectionEnd;
       s.busy = true;
       s.draft = field.value;
       field.readOnly = true;
@@ -768,6 +835,7 @@
         s.dirty = false;
         s.appliedPending = false;
         setStatusText(result.exported ? "saved" : "no changes", result.exported ? "saved" : "");
+        if (result.exported === true) rememberSavedPaperPosition(s,savedCaret);
         if (closeAfter) finishClose(closeDestination);
         else if (nextAfter) {
           if (!startNextPaper() && owns()) {
@@ -858,6 +926,10 @@
       field.readOnly = false;
       save.disabled = saveClose.disabled = saveNew.disabled = false;
       field.focus({preventScroll:true});
+      if (Number.isSafeInteger(options.restoreCaret) && options.restoreCaret >= 0) {
+        const caret = Math.min(options.restoreCaret,field.value.length);
+        field.setSelectionRange(caret,caret);
+      }
       return true;
     } catch (_error) {
       integratedPaper = null;
@@ -875,5 +947,5 @@
   });
 
   global.PocketNodePopoutEditor = Object.freeze({ open: open, apply: apply, applyAndSave: applyAndSave,
-    openBlankPaper, openContextPaper, isIntegratedPaperOpen, hasIntegratedPaperDraft, refreshIntegratedPaperAuthority, getPaperFocusGeneration });
+    openBlankPaper, openContextPaper, openLastSavedPaper, isIntegratedPaperOpen, hasIntegratedPaperDraft, refreshIntegratedPaperAuthority, getPaperFocusGeneration });
 })(window);
