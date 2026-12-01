@@ -202,3 +202,25 @@ body.phoneMode .detailCloseBtn {
 @supports not (field-sizing: content) {
   .integratedPaper .paperSheet { overflow-y: auto; }
 }
+
+/* Paper 11: the existing saved thought itself lifts, with no duplicate content.
+   The first two positions are session-local presentation, not semantic order. */
+.integratedPaper .paperSpatialRow { position: relative; min-width: 0; }
+.integratedPaper .paperSpatialRow[data-paper-placement="side"] { margin-inline-start: min(18%, 100px); }
+.integratedPaper .paperSpatialSquare {
+  position: absolute; inset-inline-start: -20px; inset-block-start: 12px;
+  width: 20px; height: 28px; padding: 0; border: 0; background: transparent;
+  display: grid; place-items: center; color: #788b9e; cursor: grab; touch-action: none;
+}
+.integratedPaper .paperSpatialSquare::before {
+  content: ""; width: 8px; height: 8px; border: 1px solid currentColor;
+  border-radius: 1px; background: #fff;
+}
+.integratedPaper .paperSpatialSquare:hover, .integratedPaper .paperSpatialSquare:focus-visible {
+  color: #24548b; outline: 2px solid #c7dbee; outline-offset: -2px;
+}
+.integratedPaper .paperSpatialRow[data-paper-lifted="true"] {
+  z-index: 2; background: #fff; transform: translateX(var(--paper-lift-x, 0px));
+  box-shadow: 0 8px 24px rgba(38,52,72,.18), 0 0 0 1px #dbe2eb;
+}
+.integratedPaper .paperSpatialRow[data-paper-lifted="true"] .paperSpatialSquare { cursor: grabbing; }

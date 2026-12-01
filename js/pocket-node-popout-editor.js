@@ -770,7 +770,110 @@
       return owns() && !s.invalid && !s.busy && !s.appliedPending
         ? paperNavigationScope(s.payload) : null;
     }
+    // Spatial Paper is presentation only: move the existing lawful history row,
+    // never clone its text, change Canon, or retain layout beyond this rendered group.
+    let lifted = null;
+    function endLift(place = false) {
+      const lift = lifted;
+      if (!lift) return false;
+      lifted = null;
+      if (place) lift.row.dataset.paperPlacement = lift.next;
+      lift.row.removeAttribute("data-paper-lifted");
+      lift.row.style.removeProperty("--paper-lift-x");
+      lift.handle.setAttribute("aria-pressed","false");
+      if (lift.pointer !== null && lift.handle.hasPointerCapture(lift.pointer)) {
+        lift.handle.releasePointerCapture(lift.pointer);
+      }
+      return true;
+    }
+    function currentSpatialRow(row, entry) {
+      const scope = historyScope();
+      if (!scope || normal.hidden || !row.isConnected || !dialog.contains(row)) return false;
+      const node = popoutTarget().getById(entry.dataset.paperHistoryId);
+      if (!node || isManagedSystemBucketNode(node)) return false;
+      const payload = popoutModel().buildPayload(node);
+      const time = captureTime(node);
+      return !payload.readOnly && ["v2","details"].includes(payload.contentKind)
+        && !!payload.originalUpdatedAt && !validateSourceIdentity(payload)
+        && paperNavigationScope(payload) === scope && historyScope() === scope
+        && popoutTarget().getById(node.id) === node
+        && entry.getAttribute("aria-label") === "Edit earlier thought: " + payload.title
+        && entry.children[0]?.textContent === (time === null ? "Entry time unavailable" : new Date(time).toLocaleDateString())
+        && entry.children[1]?.textContent === (payload.text || payload.title);
+    }
+    function validSpatialRow(row, entry) {
+      if (currentSpatialRow(row,entry)) return true;
+      endLift();
+      refreshIntegratedPaperAuthority();
+      return false;
+    }
+    function beginLift(row, entry, handle, pointer = null, x = 0) {
+      if (!validSpatialRow(row,entry)) return false;
+      endLift();
+      const original = row.dataset.paperPlacement;
+      lifted = {row,entry,handle,pointer,x,original,next:original,moved:false};
+      row.dataset.paperLifted = "true";
+      handle.setAttribute("aria-pressed","true");
+      return true;
+    }
+    function previewPlacement(next) {
+      if (!lifted) return;
+      lifted.next = next;
+      const delta = next === lifted.original ? 0 : next === "side" ? 48 : -48;
+      lifted.row.style.setProperty("--paper-lift-x",delta + "px");
+    }
+    function bindSpatialHandle(row,entry,handle) {
+      let suppressClick = false;
+      handle.addEventListener("pointerdown",ev => {
+        if (!ev.isPrimary || ev.button !== 0 || ev.ctrlKey || ev.metaKey || ev.altKey || ev.shiftKey) return;
+        suppressClick = false;
+        ev.preventDefault();
+        if (!beginLift(row,entry,handle,ev.pointerId,ev.clientX)) return;
+        try { handle.setPointerCapture(ev.pointerId); }
+        catch (_error) { endLift(); }
+      });
+      handle.addEventListener("pointermove",ev => {
+        if (lifted?.handle !== handle || lifted.pointer !== ev.pointerId) return;
+        if (!validSpatialRow(row,entry)) return;
+        const dx = ev.clientX-lifted.x;
+        if (Math.abs(dx) >= 24) lifted.moved = true;
+        previewPlacement(dx >= 24 ? "side" : dx <= -24 ? "flow" : lifted.original);
+      });
+      handle.addEventListener("pointerup",ev => {
+        if (lifted?.handle !== handle || lifted.pointer !== ev.pointerId) return;
+        if (!validSpatialRow(row,entry)) { suppressClick = true; return; }
+        suppressClick = lifted.moved;
+        endLift(lifted.moved);
+      });
+      for (const type of ["pointercancel","lostpointercapture"]) {
+        handle.addEventListener(type,ev => {
+          if (lifted?.handle === handle && lifted.pointer === ev.pointerId) {
+            suppressClick = true;
+            endLift();
+          }
+        });
+      }
+      handle.addEventListener("click",ev => {
+        ev.stopPropagation();
+        if (ev.detail !== 0 && suppressClick) { suppressClick = false; return; }
+        if (ev.ctrlKey || ev.metaKey || ev.altKey || ev.shiftKey) return;
+        if (!validSpatialRow(row,entry)) return;
+        // Enter/Space or a tap lifts; arrows choose a position, Enter/Space places.
+        if (lifted?.handle === handle && lifted.pointer === null) endLift(true);
+        else beginLift(row,entry,handle);
+      });
+      handle.addEventListener("keydown",ev => {
+        if (lifted?.handle !== handle || lifted.pointer !== null
+            || !["ArrowLeft","ArrowRight"].includes(ev.key)) return;
+        ev.preventDefault(); ev.stopPropagation();
+        if (validSpatialRow(row,entry)) previewPlacement(ev.key === "ArrowRight" ? "side" : "flow");
+      });
+      handle.addEventListener("blur",() => {
+        if (lifted?.handle === handle && lifted.pointer === null) endLift();
+      });
+    }
     function clearHistory() {
+      endLift();
       historyBefore.replaceChildren();
       historyAfter.replaceChildren();
       earlier.hidden = true;
@@ -819,21 +922,30 @@
       function reconcile(target, entries) {
         const children = Array.from(target.children);
         if (children.length === entries.length && entries.every((value,i) => {
-          const el = children[i];
-          return el.dataset.paperHistoryId === value.id
+          const el = children[i].querySelector(".paperHistoryEntry");
+          return el?.dataset.paperHistoryId === value.id
             && el.getAttribute("aria-label") === value.label
             && el.children[0]?.textContent === value.date
             && el.children[1]?.textContent === value.text;
         })) return;
+        if (lifted && target.contains(lifted.row)) endLift();
         const fragment = doc.createDocumentFragment();
         for (const value of entries) {
-          const entry = make("button",fragment,"paperHistoryEntry");
+          const row = make("div",fragment,"paperSpatialRow");
+          row.dataset.paperPlacement = "flow";
+          const entry = make("button",row,"paperHistoryEntry");
           entry.type = "button";
           entry.dataset.paperHistoryId = value.id;
           make("span",entry,"paperHistoryDate",value.date);
           make("span",entry,"paperHistoryText",value.text);
           entry.setAttribute("aria-label",value.label);
           entry.addEventListener("click",() => switchPaperTarget(value.id));
+          const handle = make("button",row,"paperSpatialSquare");
+          handle.type = "button";
+          handle.setAttribute("aria-label","Lift thought");
+          handle.setAttribute("aria-pressed","false");
+          handle.title = "Drag sideways to place, or Enter to lift, arrows to choose, Enter to place, Escape to cancel";
+          bindSpatialHandle(row,entry,handle);
         }
         target.replaceChildren(fragment);
       }
@@ -847,6 +959,7 @@
     s.refreshHistory = refreshHistory;
     function switchPaperTarget(id) {
       if (!owns() || s.busy || s.invalid || s.appliedPending) return false;
+      endLift();
       if (s.dirty) {
         setStatusText("Save or discard the current draft before changing thoughts.");
         field.focus({preventScroll:true});
@@ -893,13 +1006,13 @@
       if (s.creating) historyLimit += 10;
       else earlierExtra += 10;
       refreshHistory();
-      if (earlier.hidden) historyBefore.querySelector("button")?.focus({preventScroll:true});
+      if (earlier.hidden) historyBefore.querySelector(".paperHistoryEntry")?.focus({preventScroll:true});
     });
     later.addEventListener("click",() => {
       if (!historyScope()) return;
       laterExtra += 10;
       refreshHistory();
-      if (later.hidden) historyAfter.querySelector("button:last-child")?.focus({preventScroll:true});
+      if (later.hidden) Array.from(historyAfter.querySelectorAll(".paperHistoryEntry")).at(-1)?.focus({preventScroll:true});
     });
     writeNew.addEventListener("click",() => switchPaperTarget(""));
     const setStatusText = (message, kind = "") => {
@@ -916,6 +1029,7 @@
     };
     const showDecision = () => {
       if (!owns() || s.busy) return;
+      endLift();
       warning.textContent = s.invalid
         ? "This former-source draft is concealed. Exiting discards the private draft."
         : s.appliedPending
@@ -978,6 +1092,7 @@
     }
     async function savePaper(closeAfter, nextAfter = false) {
       if (!owns() || s.busy || s.invalid) return;
+      endLift();
       refreshIntegratedPaperAuthority();
       if (s.invalid) return;
       if (!s.dirty && !s.appliedPending) {
@@ -1085,6 +1200,7 @@
       }
       if (ev.key==="Escape") {
         ev.preventDefault(); ev.stopPropagation();
+        if (endLift()) return;
         if (!decision.hidden) { closeDestination = defaultCloseDestination; hideDecision(); } else requestClose();
         return;
       }
@@ -1095,7 +1211,7 @@
         actions[(i+(ev.key==="ArrowUp"?actions.length-1:1))%actions.length]?.focus();
       }
     });
-    dialog.addEventListener("cancel", ev => { ev.preventDefault(); requestClose(); });
+    dialog.addEventListener("cancel", ev => { ev.preventDefault(); if (!endLift()) requestClose(); });
     save.addEventListener("click", () => void savePaper(false));
     saveClose.addEventListener("click", () => { closeDestination = defaultCloseDestination; void savePaper(true); });
     saveNew.addEventListener("click", () => void savePaper(false, true));
