@@ -1,0 +1,91 @@
+name: Task Stewardship 02 integrated fictional
+on:
+  push:
+    branches:
+      - research/task-stewardship-02-20261201
+permissions:
+  contents: read
+jobs:
+  witness:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/research/task-stewardship-02-20261201' && github.event.head_commit.message == 'TASK-STEWARDSHIP-02-G2-RUN-ONCE' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Verify exact candidate and runner-only delta
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = '${{ github.sha }}'
+          test "$(git rev-parse HEAD^)" = '78de3a71fe5919c797fa69266555e41ade8ed1df'
+          test "$(git rev-parse --is-shallow-repository)" = false
+          test -z "$(git status --porcelain)"
+          test "$(git diff --name-only 78de3a71fe5919c797fa69266555e41ade8ed1df HEAD | sort)" = '.github/workflows/task-stewardship-02-fictional.yml'
+          p=pocket-research/2026-12-01/TASK-STEWARDSHIP
+          test "$(git hash-object "$p/schema.sql")" = 701f70d936d6559ec3890cf271d976152d3de187
+          test "$(git hash-object "$p/core.js")" = 17cafb59f5cc314bd44f4c1e0a07029b778cc15c
+          test "$(git hash-object "$p/witness.js")" = 5570793db57953311ed6c2b1e6044fdfe810b153
+          test "$(git hash-object "$p/README.md")" = 37884bef6f135e2bd953d0f9e3b12d994e75c119
+          test "$(git hash-object sync-service/pocket-project-documents-auth.js)" = edf9d2b9de9062e890aab86cf39eb961e95b5169
+          test "$(git hash-object pocket-research/2026-12-01/TASK-STEWARDSHIP-02/core.js)" = 8e553387dc9639878429e2d00b49c82b2e22953d
+          test "$(git hash-object pocket-research/2026-12-01/TASK-STEWARDSHIP-02/schema.sql)" = 73f956458a79927229d97219a7968aab4165f081
+          test "$(git hash-object pocket-research/2026-12-01/TASK-STEWARDSHIP-02/surface.js)" = 549192d8b49e0520ab1dae42886dbe535e4c394d
+          test "$(git hash-object pocket-research/2026-12-01/TASK-STEWARDSHIP-02/migration.js)" = 91a85f2cfc312641cb79ab94823af7edcbb84758
+          test "$(git hash-object pocket-research/2026-12-01/TASK-STEWARDSHIP-02/migration-fixture.sql)" = e2222bf0242238a7fa21e15c24b05b86939649ea
+          test "$(git hash-object pocket-research/2026-12-01/TASK-STEWARDSHIP-02/witness.js)" = 827af38ceedb07b0413d2e5dcda0840aa2a59b9b
+          test "$(git hash-object pocket-research/2026-12-01/TASK-STEWARDSHIP-02/README.md)" = 1187ad806df16a9e67e26b20bdf1c8afbb16da87
+          test "$(git hash-object sync-service/pocket-project-documents-application.js)" = 5cd7cb5dc2efe0906611dbebdf7a52c5f595c5b6
+          test "$(git hash-object sync-service/pocket-project-documents-mcp.js)" = f6470496756dfdfc482197fac34184d0a4736828
+          test "$(git hash-object .github/workflows/pocket-check.yml)" = 54af987bbd6ac90027437a00deb6f3b308f18a00
+          test "$(git hash-object .github/workflows/pocket-paper-fictional.yml)" = 34bf0cbeb8f298b5216085f2b980e5a9016ddc7b
+          test "$(git hash-object .github/workflows/task-stewardship-fictional.yml)" = dad5019c26057a0e0fd76fa02c8a31e96c5e8554
+          test "$(git hash-object package.json)" = c17f9747efbaa0a6fd15f2915bd144fd1b15e3bc
+          test "$(git hash-object package-lock.json)" = e1812a07548a303930db9cffc0f57332bbe00c06
+          test "$(git hash-object sync-service/migrations/004-pocket-project-documents.sql)" = 6a7d0031462e70fc8a908e4fbb3a404cd123bbba
+          case "$(node --version)" in v24.*) ;; *) exit 1 ;; esac
+          if env | cut -d= -f1 | grep -Eq '^(POCKET_PROJECT_DOCS_|POCKET_SYNC_DATABASE_URL$|DATABASE_URL$|RENDER_)'; then exit 1; fi
+          test -z "$(docker ps -aq)"
+          printf 'EXACT_CANDIDATE_AND_RUNNER_PREFLIGHT_PASS\n'
+      - name: Install locked dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Run single bounded integrated task service witness
+        shell: bash
+        run: |
+          set -euo pipefail
+          name=stewardship-fixture-${{ github.run_id }}
+          cleanup() {
+            rc=$?
+            trap - EXIT
+            docker rm -f "$name" >/dev/null 2>&1 || true
+            if docker inspect "$name" >/dev/null 2>&1; then echo CLEANUP_FAILED; exit 97; fi
+            echo FIXTURE_REMOVED
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          test -z "$(ss -H -ltn 'sport = :55432')"
+          docker run --rm -d --name "$name" --network host --tmpfs /var/lib/postgresql:rw -e POSTGRES_USER=fixture -e POSTGRES_PASSWORD=fictional_fixture_only -e POSTGRES_DB=task_stewardship_fixture postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328 -c listen_addresses=127.0.0.1 -c port=55432
+          for i in $(seq 1 60); do if docker exec "$name" pg_isready -h 127.0.0.1 -p 55432 -U fixture -d task_stewardship_fixture >/dev/null 2>&1; then break; fi; sleep 1; done
+          version=$(docker exec "$name" psql -X -p 55432 -U fixture -d task_stewardship_fixture -Atqc 'SHOW server_version_num')
+          test "$version" -ge 180000 && test "$version" -lt 190000
+          test "$(docker exec "$name" psql -X -p 55432 -U fixture -d task_stewardship_fixture -Atqc 'SHOW listen_addresses')" = 127.0.0.1
+          test "$(docker exec "$name" psql -X -p 55432 -U fixture -d task_stewardship_fixture -Atqc "SELECT count(*) FROM pg_tables WHERE schemaname NOT IN ('pg_catalog','information_schema')")" = 0
+          echo PG18_LOOPBACK_EMPTY_PREFLIGHT_PASS
+          STEWARDSHIP_FIXTURE_DATABASE_URL=postgresql://fixture:fictional_fixture_only@127.0.0.1:55432/task_stewardship_fixture timeout --kill-after=5s 180s node pocket-research/2026-12-01/TASK-STEWARDSHIP-02/witness.js
+      - name: Independently check fixture cleanup
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          name=stewardship-fixture-${{ github.run_id }}
+          if docker inspect "$name" >/dev/null 2>&1; then docker rm -f "$name"; fi
+          ! docker inspect "$name" >/dev/null 2>&1
+          test -z "$(docker ps -aq)"
+          test -z "$(ss -H -ltn 'sport = :55432')"
+          echo INDEPENDENT_FIXTURE_ABSENCE_PASS
