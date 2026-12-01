@@ -2092,9 +2092,17 @@ async function runContinuousPaper(client,sql,pocket,baseline,reopen){
   assert.deepEqual(await surface.locator("[data-paper-history-id], #paperText").evaluateAll(ns=>ns.map(n=>n.dataset.paperHistoryId||n.dataset.paperCurrentId)),all);
   assert.deepEqual(await readPaperCanon(page,pocket,true),before);
   assert.equal(client.responses.slice(offset).filter(x=>x.route===ROUTES.compareAndSetShadowHead).length,0);
+  const retainedHistory=await rows.elementHandles();
   await field.press("Control+End");
   await field.press("Enter");
   await field.pressSequentially("Fictional continuous edit.");
+  assert.ok(retainedHistory.length>0);
+  for(const row of retainedHistory) assert.equal(await row.evaluate(n=>n.isConnected),true);
+  assert.equal(await field.evaluate(n=>n.selectionStart===n.value.length&&n.selectionEnd===n.value.length),true);
+  const stableBefore=await field.evaluate(n=>({start:n.selectionStart,end:n.selectionEnd,scroll:n.closest(".paperDesk").scrollTop}));
+  await page.evaluate(()=>PocketNodePopoutEditor.refreshIntegratedPaperAuthority());
+  assert.deepEqual(await field.evaluate(n=>({start:n.selectionStart,end:n.selectionEnd,scroll:n.closest(".paperDesk").scrollTop})),stableBefore);
+  for(const row of retainedHistory) assert.equal(await row.evaluate(n=>n.isConnected),true);
   const revised=previous.text+"\nFictional continuous edit.";
   await fresh.click();
   assert.equal(await field.inputValue(),revised);
@@ -2127,6 +2135,17 @@ async function runContinuousPaper(client,sql,pocket,baseline,reopen){
   assert.equal(await field.evaluate(n=>document.activeElement===n),true);
   assert.deepEqual(await rows.evaluateAll(ns=>ns.map(n=>n.dataset.paperHistoryId)),all);
   await field.pressSequentially("Fictional uncommitted continuous draft.");
+  const growthOffset=client.responses.length;
+  const draftText=await field.inputValue();
+  const shortHeight=await field.evaluate(n=>n.getBoundingClientRect().height);
+  await field.fill(draftText+"\n"+Array.from({length:32},(_,i)=>"Fictional line "+i).join("\n"));
+  assert.ok(await field.evaluate(n=>n.getBoundingClientRect().height)>shortHeight+100);
+  assert.equal(await fieldHandle.evaluate(n=>n===document.getElementById("paperText")),true);
+  await field.fill(draftText);
+  assert.ok(await field.evaluate(n=>n.getBoundingClientRect().height)<shortHeight+4);
+  assert.equal(await field.evaluate(n=>document.activeElement===n),true);
+  assert.deepEqual(await readPaperCanon(page,pocket,true),accepted);
+  assert.equal(client.responses.slice(growthOffset).filter(x=>x.route===ROUTES.compareAndSetShadowHead).length,0);
   const switchOffset=client.responses.length;
   await rows.first().click();
   assert.equal(await field.inputValue(),"Fictional uncommitted continuous draft.");
@@ -2143,6 +2162,15 @@ async function runContinuousPaper(client,sql,pocket,baseline,reopen){
   await reopen();
   assert.equal(await field.inputValue(),revised);
   assert.equal(await field.evaluate(n=>n.dataset.paperCurrentId),oldest);
+  assert.ok(await surface.locator(".paperHistory[aria-label=\"Later thoughts\"] [data-paper-history-id]").count()<=2);
+  const later=surface.getByRole("button",{name:"Later thoughts",exact:true});
+  if(await later.isVisible()) {
+    const shown=await surface.locator(".paperHistory[aria-label=\"Later thoughts\"] [data-paper-history-id]").count();
+    await later.click();
+    const expanded=await surface.locator(".paperHistory[aria-label=\"Later thoughts\"] [data-paper-history-id]").count();
+    assert.ok(expanded>shown&&expanded<=shown+10);
+    assert.equal(await field.inputValue(),revised);
+  }
   assert.deepEqual(await readPaperCanon(page,pocket,true),accepted);
   assert.equal(client.responses.slice(reopenOffset).filter(x=>x.route===ROUTES.compareAndSetShadowHead).length,0);
   assert.equal(await page.evaluate(()=>hasPocketUnsavedChanges()),false);

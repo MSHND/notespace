@@ -185,3 +185,20 @@ body.phoneMode .detailCloseBtn {
 }
 .integratedPaper .paperHistoryMore { margin-bottom: 12px; }
 .integratedPaper .paperWriteNew { margin-top: 18px; }
+
+/* Paper 10: a readable measure and a single native writing surface. */
+.integratedPaper .paperContinuousPage {
+  width: min(100%, 770px);
+  padding: clamp(24px, 5vw, 52px) clamp(20px, 6vw, 56px) max(80px, 15dvh);
+}
+.integratedPaper .paperDesk { scroll-padding-block: 24px; }
+.integratedPaper .paperSheet {
+  min-height: max(180px, 30dvh); height: auto; field-sizing: content;
+  padding: 14px 0; font-size: 18px; line-height: 1.7;
+}
+.integratedPaper .paperHistoryText { font-size: 18px; line-height: 1.7; }
+.integratedPaper .paperHistoryEntry { padding: 16px 0; margin-bottom: 8px; }
+.integratedPaper .paperHistoryDate { margin-bottom: 6px; }
+@supports not (field-sizing: content) {
+  .integratedPaper .paperSheet { overflow-y: auto; }
+}

@@ -718,6 +718,9 @@
     const field = make("textarea", page, "paperSheet");
     const historyAfter = make("div", page, "paperHistory");
     historyAfter.setAttribute("aria-label", "Later thoughts");
+    const later = button(page, "Later thoughts");
+    later.className = "paperHistoryMore";
+    later.hidden = true;
     const writeNew = button(page, "Write a new thought");
     writeNew.className = "paperWriteNew";
     writeNew.hidden = true;
@@ -741,7 +744,20 @@
     const s = { payload: { ...payload }, dialog, field, label, save, saveClose, saveNew, status, warning, decisionSave, discard,
       draft: payload.text, dirty: false, busy: false, invalid: false, appliedPending: false, creating, context, creationAttempted: false };
     const owns = () => integratedPaper === s && dialog.isConnected && dialog.open;
-    let historyLimit = 2;
+    let historyLimit = 2, earlierExtra = 0, laterExtra = 0;
+    // Native content sizing keeps selection and IME composition in one textarea.
+    // Older browsers get a local height-only fallback, not a duplicate text mirror.
+    const nativeGrowth = global.CSS?.supports?.("field-sizing", "content") === true;
+    function fitPaperField() {
+      if (nativeGrowth || !owns() || field.hidden || normal.hidden) return;
+      const scroll = desk.scrollTop;
+      field.style.height = "auto";
+      field.style.height = field.scrollHeight + "px";
+      desk.scrollTop = scroll;
+    }
+    function stopPaperSizing() {
+      if (!nativeGrowth) global.removeEventListener("resize", fitPaperField);
+    }
     const captureTime = node => {
       const raw = node?.paperCapturedAt;
       if (typeof raw !== "string" || raw.length !== 24) return null;
@@ -758,6 +774,7 @@
       historyBefore.replaceChildren();
       historyAfter.replaceChildren();
       earlier.hidden = true;
+      later.hidden = true;
       writeNew.hidden = true;
       field.removeAttribute("data-paper-current-id");
     }
@@ -774,14 +791,14 @@
           || a.node.id.localeCompare(b.node.id));
       const active = s.creating ? "" : s.payload.id;
       const activeIndex = ordered.findIndex(entry => entry.node.id === active);
-      const start = Math.min(Math.max(0,ordered.length-historyLimit-(active ? 1 : 0)),
-        activeIndex < 0 ? ordered.length : activeIndex);
-      historyBefore.replaceChildren();
-      historyAfter.replaceChildren();
-      earlier.hidden = start === 0;
-      writeNew.hidden = s.creating;
-      field.dataset.paperCurrentId = active;
-      for (let i=start;i<ordered.length;i++) {
+      const start = Math.max(0,Math.min(Math.max(0,ordered.length-historyLimit-(active ? 1 : 0)),
+        activeIndex < 0 ? ordered.length : activeIndex)-(activeIndex >= 0 ? earlierExtra : 0));
+      // An old resumed thought must not materialise the entire later history.
+      // Each explicit reveal adds a bounded batch; nothing is fetched or saved.
+      const end = activeIndex < 0 ? ordered.length
+        : Math.min(ordered.length,activeIndex+1+historyLimit+laterExtra);
+      const before = [], after = [];
+      for (let i=start;i<end;i++) {
         const {node,time}=ordered[i];
         if (node.id === active) continue;
         // Re-resolve each displayed node at the same current scope before reading text.
@@ -791,16 +808,41 @@
         const payload = popoutModel().buildPayload(node);
         if (payload.readOnly || !["v2","details"].includes(payload.contentKind)
             || !payload.originalUpdatedAt || validateSourceIdentity(payload)) continue;
-        const target = activeIndex >= 0 && i > activeIndex ? historyAfter : historyBefore;
-        const entry = make("button",target,"paperHistoryEntry");
-        entry.type = "button";
-        entry.dataset.paperHistoryId = node.id;
-        const stamp = make("span",entry,"paperHistoryDate",
-          time === null ? "Entry time unavailable" : new Date(time).toLocaleDateString());
-        const copy = make("span",entry,"paperHistoryText",payload.text || payload.title);
-        entry.setAttribute("aria-label", "Edit earlier thought: " + payload.title);
-        entry.addEventListener("click",() => switchPaperTarget(node.id));
+        (activeIndex >= 0 && i > activeIndex ? after : before).push({
+          id:node.id, date:time === null ? "Entry time unavailable" : new Date(time).toLocaleDateString(),
+          text:payload.text || payload.title, label:"Edit earlier thought: " + payload.title
+        });
       }
+      if (historyScope() !== scope) { clearHistory(); return; }
+      // Recheck lawful content on every existing authority refresh, but leave
+      // identical visible elements alone (including focus and scroll anchoring).
+      function reconcile(target, entries) {
+        const children = Array.from(target.children);
+        if (children.length === entries.length && entries.every((value,i) => {
+          const el = children[i];
+          return el.dataset.paperHistoryId === value.id
+            && el.getAttribute("aria-label") === value.label
+            && el.children[0]?.textContent === value.date
+            && el.children[1]?.textContent === value.text;
+        })) return;
+        const fragment = doc.createDocumentFragment();
+        for (const value of entries) {
+          const entry = make("button",fragment,"paperHistoryEntry");
+          entry.type = "button";
+          entry.dataset.paperHistoryId = value.id;
+          make("span",entry,"paperHistoryDate",value.date);
+          make("span",entry,"paperHistoryText",value.text);
+          entry.setAttribute("aria-label",value.label);
+          entry.addEventListener("click",() => switchPaperTarget(value.id));
+        }
+        target.replaceChildren(fragment);
+      }
+      reconcile(historyBefore,before);
+      reconcile(historyAfter,after);
+      earlier.hidden = start === 0;
+      later.hidden = end === ordered.length;
+      writeNew.hidden = s.creating;
+      if (field.dataset.paperCurrentId !== active) field.dataset.paperCurrentId = active;
     }
     s.refreshHistory = refreshHistory;
     function switchPaperTarget(id) {
@@ -829,6 +871,7 @@
       // No operation, Save, change of parent or new authority follows selection alone.
       s.payload = next;
       s.creating = !id;
+      earlierExtra = laterExtra = 0;
       s.context = null;
       s.creationAttempted = false;
       s.draft = next.text;
@@ -839,6 +882,7 @@
       saveNew.title = "Save this thought and begin a fresh Paper";
       setStatusText("");
       refreshHistory();
+      fitPaperField();
       field.focus({preventScroll:true});
       field.setSelectionRange(field.value.length,field.value.length);
       field.scrollIntoView({block:"nearest"});
@@ -846,9 +890,16 @@
     }
     earlier.addEventListener("click",() => {
       if (!historyScope()) return;
-      historyLimit += 10;
+      if (s.creating) historyLimit += 10;
+      else earlierExtra += 10;
       refreshHistory();
       if (earlier.hidden) historyBefore.querySelector("button")?.focus({preventScroll:true});
+    });
+    later.addEventListener("click",() => {
+      if (!historyScope()) return;
+      laterExtra += 10;
+      refreshHistory();
+      if (later.hidden) historyAfter.querySelector("button:last-child")?.focus({preventScroll:true});
     });
     writeNew.addEventListener("click",() => switchPaperTarget(""));
     const setStatusText = (message, kind = "") => {
@@ -860,6 +911,7 @@
       if (!owns() || s.invalid || s.busy) return;
       s.draft = field.value;
       s.dirty = true;
+      fitPaperField();
       setStatusText("");
     };
     const showDecision = () => {
@@ -878,6 +930,7 @@
     const hideDecision = () => {
       decision.hidden = true;
       normal.hidden = false;
+      fitPaperField();
       (s.invalid ? close : field).focus({preventScroll:true});
     };
     function finishClose(destination = "tree") {
@@ -886,6 +939,7 @@
       s.draft = "";
       s.field.value = "";
       clearHistory();
+      stopPaperSizing();
       // Native dialog closing restores its invoker's focus. Keep Paper ownership
       // until that handoff is finished, then apply the authorised destination.
       dialog.close();
@@ -1061,6 +1115,8 @@
       field.readOnly = false;
       save.disabled = saveClose.disabled = saveNew.disabled = false;
       refreshHistory();
+      fitPaperField();
+      if (!nativeGrowth) global.addEventListener("resize", fitPaperField);
       field.focus({preventScroll:true});
       field.scrollIntoView({block:"nearest"});
       if (Number.isSafeInteger(options.restoreCaret) && options.restoreCaret >= 0) {
@@ -1069,6 +1125,7 @@
       }
       return true;
     } catch (_error) {
+      stopPaperSizing();
       integratedPaper = null;
       paperFocusGeneration += 1;
       field.value = "";
