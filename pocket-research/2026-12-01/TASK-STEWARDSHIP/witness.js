@@ -13,7 +13,7 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const pools=[0,1,2].map(()=>new Pool({connectionString:uri.href,max:1,connectionTimeoutMillis:5000,query_timeout:15000}));
   let passed=0;
   try{
-    const p=pools[2],pre=(await p.query("SELECT current_database() db,current_user usr,inet_server_addr()::text addr,current_setting('server_version_num') version")).rows[0];
+    const p=pools[2],pre=(await p.query("SELECT current_database() db,current_user usr,host(inet_server_addr()) addr,current_setting('server_version_num') version")).rows[0];
     assert.equal(pre.db,"task_stewardship_fixture");assert.equal(pre.usr,"fixture");assert.equal(pre.addr,"127.0.0.1");assert(/^18[0-9]{4}$/.test(pre.version));
     assert.equal((await p.query("SELECT count(*)::int n FROM pg_tables WHERE schemaname NOT IN ('pg_catalog','information_schema')")).rows[0].n,0);
     await p.query(fs.readFileSync(__dirname+"/schema.sql","utf8"));
@@ -56,6 +56,35 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
       }finally{await c.query("ROLLBACK").catch(()=>{});c.release();}
     }
     const winners=rs=>rs.filter(x=>x.status==="fulfilled");
+    async function finish(service,r,task){
+      const h=await mut(service,steward,op("delegate",task,bind(r)));
+      const args={...bind(r),invocation:h.invocation};
+      await mut(service,worker,op("redeem",task,args));
+      await mut(service,worker,op("return",task,{...args,ceased:true,result:"PASS",evidence:"worker-receipt"}));
+      await mut(service,steward,op("close",task,{...bind(r),evidence:"independent-closure"}));
+    }
+    await seed("disjoint-a",scope([rw("repo/fictional/files/a")]));
+    await seed("disjoint-b",scope([rw("provider/fictional/b")]));
+    const parallel=await race(()=>claim(a,"disjoint-a"),()=>claim(b,"disjoint-b"));
+    assert.equal(winners(parallel).length,2);passed++;
+    await finish(a,parallel[0].value,"disjoint-a");await finish(b,parallel[1].value,"disjoint-b");
+    await seed("prefix-a",scope([rw("repo/fictional/files/shared")]));
+    await seed("prefix-b",scope([rw("repo/fictional/files/shared/child")]));
+    const prefixRace=await race(()=>claim(a,"prefix-a"),()=>claim(b,"prefix-b"));
+    assert.equal(winners(prefixRace).length,1);
+    assert.equal(prefixRace.find(x=>x.status==="rejected").reason.code,"RESOURCE_CONFLICT");passed++;
+    const prefixWinner=winners(prefixRace)[0].value;await finish(a,prefixWinner,prefixWinner.task);
+    await seed("reader",scope([rw("repo/fictional/files/read-target","read"),rw("ci/fictional/read-result")]));
+    await seed("writer",scope([rw("repo/fictional/files/read-target")]));
+    const rwRace=await race(()=>claim(a,"reader"),()=>claim(b,"writer"));
+    assert.equal(winners(rwRace).length,1);
+    assert.equal(rwRace.find(x=>x.status==="rejected").reason.code,"RESOURCE_CONFLICT");passed++;
+    const rwWinner=winners(rwRace)[0].value;await finish(a,rwWinner,rwWinner.task);
+    await seed("withdrawn",scope([rw("ci/fictional/withdrawn")]));
+    await mut(a,owner,op("revoke","withdrawn",{revision:1}));
+    await deny(claim(a,"withdrawn",2),"NOT_READY");
+    await seed("expired",scope([rw("ci/fictional/expired")],{deadline:new Date(Date.now()-1000).toISOString()}));
+    await deny(claim(a,"expired"),"EXPIRED");
     await seed("paper",scope([rw("repo/fictional/files/paper")]));
     await seed("hosted",scope([rw("provider/fictional/temp")],{temporaryNamespace:"provider/fictional/temp"}));
     await seed("overlap",scope([rw("repo/fictional/files/paper/child")]));

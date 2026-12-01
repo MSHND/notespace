@@ -100,6 +100,9 @@ function makeService({pool,authenticate}){
         ok(!t.approval.resources.some(r=>active.some(q=>collision(r,q))),"RESOURCE_CONFLICT");
         for(const r of t.approval.resources)await c.query("INSERT INTO "+S+".reservation(task_id,resource,mode) VALUES($1,$2,$3)",[t.id,r.resource,r.mode]);
         await save(c,t,{state:"CLAIMED",generation:t.generation+1,claim:randomUUID()});
+      }else if(x.action==="revoke"&&t.state==="READY"){
+        ok(x.revision===t.revision&&t.approved,"NOT_READY");
+        await save(c,t,{approved:false});
       }else{
         generation(t,x);
         switch(x.action){
