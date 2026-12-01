@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   witness:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/research/task-stewardship-01-20261201' && github.event.head_commit.message == 'TASK-STEWARDSHIP-G4-RUN-ONCE' && github.run_attempt == 1
+    if: github.event_name == 'push' && github.ref == 'refs/heads/research/task-stewardship-01-20261201' && github.event.head_commit.message == 'TASK-STEWARDSHIP-G6-RUN-ONCE' && github.run_attempt == 1
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
@@ -24,16 +24,16 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = '${{ github.sha }}'
-          test "$(git rev-parse HEAD^)" = '77158f7278ebdc60568c03520e05ae0c47dafb16'
-          test "$(git rev-parse HEAD^^)" = '96bd8e76a777e2ba634535fa876fc397fcd3bb1a'
+          test "$(git rev-parse HEAD^)" = '76b49a7f5619e90f48d8297c68a3f1f901f548e0'
           test "$(git rev-parse --is-shallow-repository)" = false
           test -z "$(git status --porcelain)"
-          test "$(git diff --name-only 96bd8e76a777e2ba634535fa876fc397fcd3bb1a HEAD | sort)" = $'.github/workflows/pocket-check.yml\n.github/workflows/task-stewardship-fictional.yml'
+          test "$(git diff --name-only 76b49a7f5619e90f48d8297c68a3f1f901f548e0 HEAD | sort)" = '.github/workflows/task-stewardship-fictional.yml'
           p=pocket-research/2026-12-01/TASK-STEWARDSHIP
           test "$(git hash-object "$p/schema.sql")" = 701f70d936d6559ec3890cf271d976152d3de187
           test "$(git hash-object "$p/core.js")" = 17cafb59f5cc314bd44f4c1e0a07029b778cc15c
-          test "$(git hash-object "$p/witness.js")" = fc8ecf433012b1e39332fc15798f968d0c264376
+          test "$(git hash-object "$p/witness.js")" = 5570793db57953311ed6c2b1e6044fdfe810b153
           test "$(git hash-object "$p/README.md")" = 37884bef6f135e2bd953d0f9e3b12d994e75c119
+          test "$(git hash-object sync-service/pocket-project-documents-auth.js)" = edf9d2b9de9062e890aab86cf39eb961e95b5169
           case "$(node --version)" in v24.*) ;; *) exit 1 ;; esac
           if env | cut -d= -f1 | grep -Eq '^(POCKET_PROJECT_DOCS_|POCKET_SYNC_DATABASE_URL$|DATABASE_URL$|RENDER_)'; then exit 1; fi
           test -z "$(docker ps -aq)"
