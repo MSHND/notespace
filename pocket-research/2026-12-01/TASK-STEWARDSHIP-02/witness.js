@@ -7,13 +7,25 @@ const {createIsolatedTaskApplication}=require("./surface.js");
 const {dryRun,cutoverFixture,sha}=require("./migration.js");
 const {createProjectDocumentsPostgresStore}=require("../../../sync-service/pocket-project-documents-postgres-store.js");
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
+// Bounded fictional diagnostics: never print raw messages, stacks, tokens, bodies or SQL.
+const diagnostic={phase:"fixture-preflight",operation:"none",httpStatus:null,responseKind:"none",checks:0};
+function stage(phase){diagnostic.phase=phase;diagnostic.operation="none";diagnostic.httpStatus=null;diagnostic.responseKind="none";}
+function safeError(e){
+ const tag=v=>typeof v==="string"&&/^[A-Za-z0-9_-]{1,64}$/.test(v)?v:"unclassified";
+ const frames=String(e?.stack??"").split("\n").slice(1,13).flatMap(line=>{
+   const m=line.match(/(?:^|[\s(/\\])([A-Za-z0-9_.-]+\.(?:js|cjs|mjs|ts)):(\d{1,7}):(\d{1,7})\)?\s*$/);
+   return m?[m[1]+":"+m[2]+":"+m[3]]:[];
+ }).slice(0,5);
+ const property=typeof e?.message==="string"?e.message.match(/^Cannot read properties of (undefined|null) \(reading '([A-Za-z0-9_]{1,40})'\)$/):null;
+ return {name:tag(e?.name),code:tag(e?.code),...diagnostic,frames,...(property?{propertyOf:property[1],property:property[2]}:{})};
+}
 (async()=>{
  const uri=new URL(process.env.STEWARDSHIP_FIXTURE_DATABASE_URL||"invalid:");
  assert.equal(uri.protocol,"postgresql:");assert.equal(uri.hostname,"127.0.0.1");assert.equal(uri.username,"fixture");assert.equal(uri.pathname,"/task_stewardship_fixture");assert.equal(uri.search,"");assert.equal(uri.hash,"");
  for(const k of Object.keys(process.env))assert(!/^POCKET_PROJECT_DOCS_|^POCKET_SYNC_DATABASE_URL$|^DATABASE_URL$|^RENDER_/.test(k),"PROTECTED_ENV");
  const admin=new Pool({connectionString:uri.href,max:6,connectionTimeoutMillis:5000,query_timeout:20000});
  let runtime=null,server=null,app=null,config=null,store=null,passed=0,seq=0;
- const bytes={};const check=()=>{passed++;};
+ const bytes=Object.create(null);const check=()=>{passed++;diagnostic.checks=passed;};
  const waiters=async count=>{
    for(let i=0;i<100;i++){if((await admin.query("SELECT count(*)::int n FROM pg_locks WHERE locktype='advisory' AND NOT granted AND objid=$1",[LOCK])).rows[0].n>=count)return;await pause(20);}
    assert.fail("independent transaction waiters not observed");
@@ -28,14 +40,21 @@ const pause=ms=>new Promise(r=>setTimeout(r,ms));
    // Retain and execute the original exact G6 witness without changing any of its assertions.
    const g6=execFileSync(process.execPath,[path.join(__dirname,"../TASK-STEWARDSHIP/witness.js")],{encoding:"utf8",timeout:90000,env:process.env});
    assert.match(g6,/TASK_STEWARDSHIP_WITNESS=PASS checks=29 compactViewBytes=/);console.log(g6.trim());check();
+   stage("fixture-schema");
    await admin.query("CREATE TABLE public.pocket_sync_schema(schema_name text PRIMARY KEY,schema_version integer NOT NULL)");
    await admin.query(fs.readFileSync(path.join(__dirname,"../../../sync-service/migrations/004-pocket-project-documents.sql"),"utf8"));
    await admin.query(fs.readFileSync(path.join(__dirname,"schema.sql"),"utf8"));
    await admin.query(fs.readFileSync(path.join(__dirname,"migration-fixture.sql"),"utf8"));
    function newRuntime(){return new Pool({connectionString:uri.href,options:"-c role=task_stewardship_02_runtime",max:6,connectionTimeoutMillis:5000,query_timeout:15000});}
+   stage("runtime-role");
    runtime=newRuntime();assert.equal((await runtime.query("SELECT current_user usr")).rows[0].usr,"task_stewardship_02_runtime");
    store=createProjectDocumentsPostgresStore({pool:runtime});
-   const jose=await import("jose"),key=await jose.generateKeyPair("RS256"),jwk=await jose.exportJWK(key.publicKey);Object.assign(jwk,{kid:"fictional-only",use:"sig",alg:"RS256"});
+   stage("fictional-signing-key");
+   const jose=await import("jose"),key=await jose.generateKeyPair("RS256");
+   assert(key?.publicKey&&key?.privateKey,"fictional key pair missing");
+   const publicJwk=await jose.exportJWK(key.publicKey);
+   assert(publicJwk&&publicJwk.kty==="RSA"&&typeof publicJwk.n==="string"&&typeof publicJwk.e==="string"&&!Object.hasOwn(publicJwk,"d"),"fictional public JWK shape");
+   const jwk={...publicJwk,kid:"fictional-only",use:"sig",alg:"RS256"};
    const issuer="https://fictional.invalid/",audience="fictional-task-02";
    const identity=new Map([["owner-a",["owner-client","owner"]],["steward-a",["steward-client","steward"]],["worker-a",["worker-client","worker"]],["worker-b",["other-worker-client","worker"]],["steward-b",["other-steward-client","steward"]]]);
    const briefs=new Map(),consents=new Map(),evidence=new Map();
@@ -65,23 +84,31 @@ const pause=ms=>new Promise(r=>setTimeout(r,ms));
      config={issuer,audience,jwksUrl:origin+"/jwks",resourceUrl:origin+"/project-docs/mcp",resourceMetadataUrl:origin+"/.well-known/oauth-protected-resource/project-docs/mcp",mcpRoot:"/project-docs/mcp",readScope:"fixture.docs.read",writeScope:"fixture.docs.write",taskReadScope:"fixture.tasks.read",taskWriteScope:"fixture.tasks.write"};
      app=createIsolatedTaskApplication({config,store,pool:runtime,policy,enabled});return actual;
    }
+   stage("dormant-http-listener");
    const port=await listen(0,false);
    async function token(subject,client,scope="fixture.tasks.read fixture.tasks.write",aud=audience,exp="5m"){
      return new jose.SignJWT({scope,client_id:client,azp:client}).setProtectedHeader({alg:"RS256",kid:jwk.kid}).setIssuer(issuer).setAudience(aud).setSubject(subject).setIssuedAt().setExpirationTime(exp).sign(key.privateKey);
    }
+   stage("fictional-tokens");
    const owner=await token("owner-a","owner-client"),steward=await token("steward-a","steward-client"),worker=await token("worker-a","worker-client"),wrongWorker=await token("worker-b","other-worker-client"),wrongSteward=await token("steward-b","other-steward-client"),spoof=await token("worker-a","owner-client"),expired=await token("worker-a","worker-client","fixture.tasks.read fixture.tasks.write",audience,Math.floor(Date.now()/1000)-10),wrongAud=await token("worker-a","worker-client","fixture.tasks.read fixture.tasks.write","wrong-audience");
    const legacy=await token("legacy-user","legacy-client","fixture.docs.read fixture.docs.write"),mixed=await token("worker-a","worker-client","fixture.docs.read fixture.docs.write fixture.tasks.read fixture.tasks.write");
    async function rpc(tok,method,params,status=200,allowRpcError=false){
      const id=++seq,body=JSON.stringify({jsonrpc:"2.0",id,method,params});
+     const operation=method==="tools/call"?params.name:method;
+     diagnostic.operation=/^[a-z_/]{1,64}$/.test(operation)?operation:"other";diagnostic.httpStatus=null;diagnostic.responseKind="none";
      const response=await fetch(config.resourceUrl,{method:"POST",headers:{"Content-Type":"application/json",Accept:"application/json, text/event-stream",Authorization:"Bearer "+tok,"MCP-Protocol-Version":"2025-06-18"},body});
-     const raw=await response.text();assert.equal(response.status,status,method);
+     diagnostic.httpStatus=response.status;const raw=await response.text();assert.equal(response.status,status,method);
      const k=method==="tools/call"?params.name:method;const c=bytes[k]??={requests:0,requestBytes:0,responseBytes:0};c.requests++;c.requestBytes+=Buffer.byteLength(body);c.responseBytes+=Buffer.byteLength(raw);
      if(status!==200)return null;
-     const msg=response.headers.get("content-type")?.includes("text/event-stream")?raw.split(/\r?\n/).filter(l=>l.startsWith("data:")).map(l=>JSON.parse(l.slice(5).trim())).find(x=>x.id===id):JSON.parse(raw);
-     assert(msg&&msg.id===id,"MCP response");if(msg.error){assert(allowRpcError&&msg.error.code===-32603,"unexpected JSON-RPC error");return {isError:true};}return msg.result;
+     const isSse=response.headers.get("content-type")?.includes("text/event-stream");diagnostic.responseKind=isSse?"sse":"json";
+     const msg=isSse?raw.split(/\r?\n/).filter(l=>l.startsWith("data:")&&l.slice(5).trim()).map(l=>JSON.parse(l.slice(5).trim())).find(x=>x&&x.id===id):JSON.parse(raw);
+     assert(msg&&typeof msg==="object"&&!Array.isArray(msg)&&msg.jsonrpc==="2.0"&&msg.id===id,"MCP response envelope");
+     assert(Object.hasOwn(msg,"error")!==Object.hasOwn(msg,"result"),"MCP response must contain exactly one error or result");
+     if(msg.error){diagnostic.responseKind="rpc-error";assert(allowRpcError&&msg.error.code===-32603,"unexpected JSON-RPC error");return {isError:true};}
+     assert(msg.result&&typeof msg.result==="object"&&!Array.isArray(msg.result),"MCP result object missing");diagnostic.responseKind="result";return msg.result;
    }
-   const list=async tok=>(await rpc(tok,"tools/list",{})).tools.map(t=>t.name);
-   const call=async(tok,name,args,deny=false)=>{const r=await rpc(tok,"tools/call",{name,arguments:args});if(deny){assert.equal(r.isError,true,name);check();return null;}assert(!r.isError&&r.structuredContent,name);return r.structuredContent;};
+   const list=async tok=>{const result=await rpc(tok,"tools/list",{});assert(Array.isArray(result.tools)&&result.tools.every(t=>t&&typeof t.name==="string"),"MCP tools list shape");return result.tools.map(t=>t.name);};
+   const call=async(tok,name,args,deny=false)=>{const r=await rpc(tok,"tools/call",{name,arguments:args});if(deny){assert.equal(r.isError,true,name);check();return null;}assert(!r.isError&&r.structuredContent&&typeof r.structuredContent==="object"&&!Array.isArray(r.structuredContent),name);return r.structuredContent;};
    const act=(tok,x,deny=false)=>call(tok,["redeem","start","return"].includes(x.action)?"worker_transition":"task_transition",x,deny);
    const op=(task,action,extra={})=>({task,action,operation:randomUUID(),...extra});
    const pin=t=>({revision:t.revision,claim:t.claim,generation:t.generation});
@@ -115,6 +142,7 @@ const pause=ms=>new Promise(r=>setTimeout(r,ms));
      const closed=await committed(steward,op(t.task,"close",{...pin(ret),evidence:await currentEvidence(t.task,"independent-reconciliation","steward-a")}));
      assert.equal(closed.state,"CLOSED");assert.equal(await reservations(t.task),0);check();return closed;
    }
+   stage("dormant-legacy-routes");
    const stewardMode={worker:null,execution:"steward"};
    assert.equal((await list(legacy)).length,4);assert.equal((await list(steward)).length,4);
    await call(steward,"list_project_documents",{},true); // no generic scope in dormant module
@@ -122,12 +150,14 @@ const pause=ms=>new Promise(r=>setTimeout(r,ms));
    const old=(await call(legacy,"create_project_document",{name:"shared.active-work",content:snapshotContent})).document;
    assert.equal(old.revision,1);check();
    // Enable only fictional task adapter; legacy authority remains until atomic fixture cutover.
+   stage("enabled-scoped-auth");
    app=createIsolatedTaskApplication({config,store,pool:runtime,policy,enabled:true});
    assert.equal((await list(legacy)).length,4);assert((await list(steward)).includes("task_transition"));
    assert.deepEqual((await list(worker)).sort(),["task_receipt","worker_check","worker_transition"]);
    assert.deepEqual(await list(spoof),[]);await call(mixed,"read_project_document",{name:"shared.active-work"},true);
    await rpc(expired,"tools/list",{},401);await rpc(wrongAud,"tools/list",{},401);check();
    await call(steward,"task_view",{limit:1},true);
+   stage("single-authority-migration");
    const makeManifest=doc=>({sourceRevision:doc.revision,sourceSha:sha(Buffer.from(doc.content,"utf8")),inventory:["POCKET-EXAMPLE-A","POCKET-EXAMPLE-B"],mapping:[{task:"POCKET-EXAMPLE-A",oldState:"HELD",evidence:"fictional-hold",quiescent:true},{task:"POCKET-EXAMPLE-B",oldState:"TERMINAL",evidence:"fictional-terminal",quiescent:true}]});
    const m1=makeManifest(old);assert.equal(dryRun(old,m1).mapping[0].state,"HOLD");
    assert.throws(()=>dryRun(old,{...m1,mapping:m1.mapping.slice(0,1)}));assert.throws(()=>dryRun(old,{...m1,sourceSha:"0".repeat(64)}));check();
@@ -151,6 +181,7 @@ const pause=ms=>new Promise(r=>setTimeout(r,ms));
    }
    const raceClaim=t=>act(steward,op(t.task,"claim",{revision:t.revision}));
    const wins=rs=>rs.filter(v=>v.status==="fulfilled").map(v=>v.value);
+   stage("concurrent-claims");
    const a=await prepare("POCKET-A",resource+"/a",stewardMode),b=await prepare("POCKET-B",resource+"/b",stewardMode);
    const disjoint=wins(await race(()=>raceClaim(a),()=>raceClaim(b)));assert.equal(disjoint.length,2);check();
    for(const t of disjoint)await finishSteward(t);
@@ -161,6 +192,7 @@ const pause=ms=>new Promise(r=>setTimeout(r,ms));
    const sc=same[0];await call(steward,"task_check",{task:sc.task,claim:sc.claim,generation:sc.generation,verb:"run",resource:resource+"/e"});
    await call(steward,"task_check",{task:sc.task,claim:sc.claim,generation:sc.generation,verb:"run",resource:resource+"/other"},true);
    await finishSteward(sc);
+   stage("delegation-and-revocation");
    const w=await prepare("POCKET-WORK",temporary,{resources:[rw(temporary)],temporaryNamespace:temporary});
    const claimed=await committed(steward,op(w.task,"claim",{revision:w.revision}));
    await act(wrongSteward,op(w.task,"delegate",pin(claimed)),true);
@@ -180,6 +212,7 @@ const pause=ms=>new Promise(r=>setTimeout(r,ms));
    await call(worker,"worker_check",workerCheck,true);
    const revoked=await act(owner,op(w.task,"revoke",{revision:started.revision}));assert.equal(revoked.state,"HOLD");assert((await reservations(w.task))>0);
    // Stop the actual HTTP listener and replace runtime pool and verifier. Database is unchanged.
+   stage("restart-and-recovery");
    await stopServer();await runtime.end();runtime=newRuntime();store=createProjectDocumentsPostgresStore({pool:runtime});await listen(port,true);
    assert.equal((await read(w.task)).state,"HOLD");
    const past=await call(steward,"task_receipt",{task:w.task,operation:redeem.operation},true);assert.equal(past,null); // no worker receipt disclosure
@@ -192,6 +225,7 @@ const pause=ms=>new Promise(r=>setTimeout(r,ms));
    const closed=await committed(steward,op(w.task,"close",{...pin(recovered),evidence:await currentEvidence(w.task,"independent-reconciliation","steward-a")}));
    assert.equal(closed.result,"STOP");assert.equal(await reservations(w.task),0);check();
    // Normal worker return and genuine concurrent single redemption, with exact historical receipt.
+   stage("worker-return-and-expiry");
    const normal=await prepare("POCKET-NORMAL",resource+"/normal");
    const nc=await raceClaim(normal),nd=await committed(steward,op(normal.task,"delegate",pin(nc)));
    const redemptionRace=await race(()=>act(worker,op(normal.task,"redeem",bind(nd,nd.invocation))),()=>act(worker,op(normal.task,"redeem",bind(nd,nd.invocation))));
@@ -214,6 +248,7 @@ const pause=ms=>new Promise(r=>setTimeout(r,ms));
    await committed(steward,normalClose);
    await act(steward,{...normalClose,evidence:"different-request-same-operation"},true);
    assert.equal(returned.state,"HOLD");assert.equal(await reservations(normal.task),0);check();
+   stage("cancel-and-withdraw");
    const cancel=await prepare("POCKET-CANCEL",resource+"/cancel");
    const cc=await raceClaim(cancel),cd=await committed(steward,op(cancel.task,"delegate",pin(cc)));
    const cancelled=await act(steward,op(cancel.task,"cancel-unredeemed",{...pin(cd),evidence:await currentEvidence(cancel.task,"unredeemed-cessation","steward-a")}));
@@ -223,6 +258,7 @@ const pause=ms=>new Promise(r=>setTimeout(r,ms));
    const wh=await act(owner,op(withdrawn.task,"revoke",{revision:withdrawn.revision}));assert.equal(wh.state,"HOLD");await act(steward,op(withdrawn.task,"claim",{revision:wh.revision}),true);assert.equal(await reservations(withdrawn.task),0);check();
 
    // Prove ordinary runtime audit/consent privilege enforcement, and transactional rollback.
+   stage("audit-privileges-and-rollback");
    for(const table of ["audit","consent"]){
      for(const query of ["UPDATE "+S+"."+table+" SET task_id=task_id","DELETE FROM "+S+"."+table,"TRUNCATE "+S+"."+table]){
        await assert.rejects(runtime.query(query),e=>e.code==="42501");check();
@@ -233,6 +269,7 @@ const pause=ms=>new Promise(r=>setTimeout(r,ms));
    await admin.query("CREATE TRIGGER reject_audit BEFORE INSERT ON "+S+".audit FOR EACH ROW EXECUTE FUNCTION "+S+".reject_audit()");
    await act(steward,op(rb.task,"claim",{revision:rb.revision}),true);assert.equal((await db(rb.task)).state,"READY");assert.equal(await reservations(rb.task),0);check();
    // Explicit visibility projection, no broad worker access, bounded pages, and measured wire bytes.
+   stage("visibility-and-pagination");
    define("POCKET-OTHER",resource+"/other",{steward:"steward-b"});
    const other=briefs.get("POCKET-OTHER");
    await act(wrongSteward,op("POCKET-OTHER","prepare",{briefDigest:other.briefDigest}));
@@ -242,5 +279,6 @@ const pause=ms=>new Promise(r=>setTimeout(r,ms));
    const direct=(await admin.query("SELECT id FROM "+S+".task WHERE approval->>'steward'='steward-a' ORDER BY id COLLATE \"C\"")).rows.map(t=>t.id);
    assert.deepEqual(all,direct);check();
    console.log("TASK_STEWARDSHIP_02_WITNESS=PASS checks="+passed+" wireBytes="+JSON.stringify(bytes));
- }finally{await stopServer().catch(()=>{});if(runtime)await runtime.end();await admin.end();}
-})().catch(e=>{console.error("TASK_STEWARDSHIP_02_WITNESS=FAIL",e.code||e.name);process.exitCode=1;});
+ }catch(e){console.error("TASK_STEWARDSHIP_02_DIAGNOSTIC",JSON.stringify(safeError(e)));throw e;}
+ finally{await stopServer().catch(()=>{});if(runtime)await runtime.end();await admin.end();}
+})().catch(e=>{console.error("TASK_STEWARDSHIP_02_WITNESS=FAIL",JSON.stringify(safeError(e)));process.exitCode=1;});
