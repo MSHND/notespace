@@ -572,6 +572,37 @@ function recordOp(op) {
   return entry;
 }
 
+// Commit one preflighted Paper group to the existing operation journal before
+// exposing any working mutation. No individual Tree move/undo side effects.
+function recordPaperSemanticBatch(nextNodes, operations) {
+  if (!Array.isArray(state.ops) || state.ops.length || state.activeSaveOperationCeiling
+      || !Array.isArray(nextNodes) || nextNodes.length !== state.nodes.length
+      || !Array.isArray(operations) || !operations.length || operations.length > 128
+      || !operations.every(op=>op.type === operations[0].type
+        && ["paper-subordinate","paper-connect"].includes(op.type))) return null;
+  const owner = window.PocketDeviceChanges;
+  if (typeof owner?.coerceDocument !== "function" || typeof owner?.describeDocumentTransition !== "function") return null;
+  const before = capturePocketOperationDocument();
+  const next = owner.coerceDocument({nodes:nextNodes,tombstones:state.tombstones,
+    rootExtras:state.rootExtras,dataExtras:state.dataExtras});
+  if (!before || !next?.ok) return null;
+  const type = operations[0].type;
+  const described = owner.describeDocumentTransition(before,next.document,{operationType:type});
+  if (!described?.ok || !described.records?.length) return null;
+  const changes = clonePocketOperationValue(described.records);
+  const after = clonePocketOperationValue(next.document);
+  if (!changes || !after) return null;
+  const seq = allocatePocketOperationSequence();
+  const entry = {type,ids:operations.map(op=>op.input.nodeId),changes,seq,at:nowIso()};
+  if (!capturePocketStarlingOwnerWorkingOperations(seq,operations)) return null;
+  state.nodes = nextNodes;
+  state.ops.push(entry);
+  state.operationDocumentAnchor = after;
+  // The existing safety copy is not an accepted Save receipt.
+  try { saveLocalSafetySnapshot(type); } catch (_error) {}
+  return entry;
+}
+
 function getPocketUnsavedOperationCount() {
   return Array.isArray(state.ops) ? state.ops.length : 0;
 }

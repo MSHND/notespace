@@ -1597,6 +1597,8 @@
     const fields = Object.freeze({
       payload: Object.freeze(["nodeId", "payload"]),
       move: Object.freeze(["nodeId", "fromIndex", "newParentId", "toIndex"]),
+      "paper-subordinate": Object.freeze(["nodeId", "fromIndex", "newParentId", "toIndex"]),
+      "paper-connect": Object.freeze(["nodeId", "targetId"]),
       reorder: Object.freeze(["nodeId", "fromIndex", "toIndex"]),
       delete: Object.freeze(["nodeId", "fromIndex"]),
       restore: Object.freeze(["nodeId", "fromIndex", "newParentId", "toIndex"]),
@@ -1810,10 +1812,107 @@
     return {pocket, byNode:new Map(metadata.units.map(row => [row.nodeId,row])), touched:new Set(), input,
       acceptedChanges:metadata.acceptedChanges.slice()};
   }
+  // Paper organisation is a distinct restricted-edition command, never an
+  // interpretation of ordinary move, position, title or chronological proximity.
+  const paperRelationKey = "paperConnectedTo";
+  const paperId = id => typeof id === "string" && id !== "root" && /^[A-Za-z0-9_-]{1,80}$/.test(id);
+  const paperCommand = type => type === "paper-subordinate" || type === "paper-connect";
+  function paperLinks(payload) {
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+    if (!Object.hasOwn(payload,paperRelationKey)) return [];
+    const ids = payload[paperRelationKey];
+    return Array.isArray(ids) && ids.length <= 128 && ids.every(paperId)
+      && new Set(ids).size === ids.length ? ids : null;
+  }
+  async function paperPayload(state,id) {
+    const located = await readTrieValue(state,state.root.contentRef,"content-trie",id);
+    if (!located.ok || !located.found) return null;
+    const record = await load(state,located.valueRef,"content-record");
+    return record.ok && validContentRecord(state.logical,record.object,id)
+      ? record.object.payload : null;
+  }
+  async function paperEndpoint(state,edition,id) {
+    if (!paperId(id) || !edition.byNode.has(id)) return null;
+    const placement = await readPlacement(state,id,"unknown-node");
+    if (!placement.ok || !(await currentNode(state,id,placement.record)).ok) return null;
+    const payload = await paperPayload(state,id);
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)
+        || payload.system?.managed === true || !paperLinks(payload)) return null;
+    return {payload,parentId:placement.record.parentId};
+  }
+  async function paperGroupAllowed(state,operations,edition) {
+    if (!edition || !operations.length || operations.length > 128) return false;
+    const type = operations[0].type;
+    const destination = op => type === "paper-subordinate" ? op.input.newParentId : op.input.targetId;
+    const target = destination(operations[0]);
+    const ids = new Set(operations.map(op=>op.input.nodeId));
+    if (!paperId(target) || ids.has(target) || ids.size !== operations.length
+        || operations.some(op=>op.type!==type || destination(op)!==target || !paperId(op.input.nodeId))) return false;
+    if (!await paperEndpoint(state,edition,target)) return false;
+    for (const id of ids) {
+      const node = await paperEndpoint(state,edition,id);
+      if (!node) return false;
+      if (type === "paper-subordinate") {
+        if (node.parentId === target) return false;
+        const chain = new Set([id]);
+        let parent = node.parentId;
+        while (parent !== "root") {
+          if (chain.has(parent) || ids.has(parent)) return false;
+          chain.add(parent);
+          const ancestor = await paperEndpoint(state,edition,parent);
+          if (!ancestor) return false;
+          parent = ancestor.parentId;
+        }
+        const destinationPlacement = await readPlacement(state,target,"unknown-parent");
+        if (!destinationPlacement.ok || !(await placementDomain(state,target,destinationPlacement.record,id)).ok) return false;
+      } else {
+        if (paperLinks(node.payload).includes(target) || paperLinks(node.payload).length >= 128) return false;
+      }
+    }
+    if (type === "paper-connect") {
+      // Directed non-parent links; refuse a cycle or an unavailable endpoint.
+      const visiting = new Set(), visited = new Set();
+      async function walk(id) {
+        if (ids.has(id) || visiting.has(id)) return false;
+        if (visited.has(id)) return true;
+        if (visiting.size + visited.size >= WE01_CANON_LIMIT) return false;
+        const node = await paperEndpoint(state,edition,id);
+        if (!node) return false;
+        visiting.add(id);
+        for (const next of paperLinks(node.payload)) if (!await walk(next)) return false;
+        visiting.delete(id); visited.add(id); return true;
+      }
+      if (!await walk(target)) return false;
+    }
+    return true;
+  }
   async function editionOperationAllowed(state, operation, edition) {
     const {type,input} = operation;
-    if (type === "payload") return edition.byNode.has(input.nodeId) || edition.touched.has(input.nodeId);
-    if (type !== "insert" || edition.byNode.has(input.nodeId) || edition.touched.has(input.nodeId)) return false;
+    if (type === "payload") {
+      if (!edition.byNode.has(input.nodeId) && !edition.touched.has(input.nodeId)) return false;
+      const prior = await paperPayload(state,input.nodeId);
+      if (!prior) return false;
+      // Ordinary edits must preserve accepted links exactly. Only explicit
+      // Paper connection commands may change this reserved metadata.
+      if (Object.hasOwn(prior,paperRelationKey) || Object.hasOwn(input.payload || {},paperRelationKey)) {
+        if (!Object.hasOwn(prior,paperRelationKey) || !Object.hasOwn(input.payload || {},paperRelationKey)
+            || !paperLinks(prior) || !paperLinks(input.payload)) return false;
+        return JSON.stringify(prior[paperRelationKey]) === JSON.stringify(input.payload[paperRelationKey]);
+      }
+      return true;
+    }
+    if (type === "paper-connect") return !!await paperEndpoint(state,edition,input.nodeId)
+      && !!await paperEndpoint(state,edition,input.targetId);
+    if (type === "paper-subordinate") {
+      if (!await paperEndpoint(state,edition,input.nodeId) || !await paperEndpoint(state,edition,input.newParentId)) return false;
+      const children = await readChildrenRef(state,input.newParentId);
+      if (!children.ok) return false;
+      if (!children.found) return input.toIndex === 0;
+      const sequence = await sequenceRoot(state,children.valueRef);
+      return sequence.ok && input.toIndex === sequence.page.count;
+    }
+    if (type !== "insert" || edition.byNode.has(input.nodeId) || edition.touched.has(input.nodeId)
+        || Object.hasOwn(input.payload || {},paperRelationKey)) return false;
     if (input.parentId !== "root" && !edition.byNode.has(input.parentId) && !edition.touched.has(input.parentId)) return false;
     const children = await readChildrenRef(state,input.parentId);
     if (!children.ok) return false;
@@ -1824,7 +1923,8 @@
   async function editionNodeRefs(state,nodeId) {
     const content = await readTrieValue(state,state.root.contentRef,"content-trie",nodeId);
     const children = await readChildrenRef(state,nodeId);
-    return content.ok && children.ok ? [content.found ? content.valueRef : null, children.found ? children.valueRef : null] : null;
+    const placement = await readTrieValue(state,state.root.placementRef,"placement-trie",nodeId);
+    return content.ok && children.ok && placement.ok ? [content.found ? content.valueRef : null, children.found ? children.valueRef : null, placement.found ? placement.valueRef : null] : null;
   }
   async function editionProjection(original, state, edition, operations, projection) {
     const units = new Map(edition.byNode), effects = [];
@@ -1833,7 +1933,7 @@
       const prior = edition.byNode.get(nodeId) || null;
       const before = await editionNodeRefs(original,nodeId), after = await editionNodeRefs(state,nodeId);
       if (!before || !after || !after[0] || (!!before[0] !== !!prior)) return editionPreparationRejected("change-node-unproved");
-      if (prior && before[0] === after[0] && before[1] === after[1]) continue;
+      if (prior && before.every((ref,i)=>ref===after[i])) continue;
       const unique = edition.pocket + ":" + edition.input.changeId + ":" + (++ordinal);
       const row = {nodeId, unitId:prior ? prior.unitId : "u:" + unique, versionId:"v:" + unique};
       if ([...units.values()].some(item => item.nodeId !== nodeId &&
@@ -1893,6 +1993,12 @@
     );
     let finalCandidate = null;
     const deleteRetentions = [];
+    const hasPaperCommand = captured.operations.some(op=>paperCommand(op.type));
+    if (hasPaperCommand && (!captured.operations.every(op=>paperCommand(op.type))
+        || !await paperGroupAllowed(workingState,captured.operations,edition))) {
+      if (edition) editionPreparationRejected("operation-not-admitted");
+      return composeFailure("working-edition-operation-not-admitted");
+    }
     for (let operationIndex = 0; operationIndex < captured.operations.length; operationIndex += 1) {
       const operation = captured.operations[operationIndex];
       if (edition && !await editionOperationAllowed(workingState,operation,edition)) {
@@ -1901,8 +2007,15 @@
       }
       const workingBase = Object.freeze({});
       baseStates.set(workingBase, workingState);
-      let result;
-      if (operation.type === "payload")
+      let result, formerPaperParent = null;
+      if (operation.type === "paper-subordinate") {
+        const prior = await readPlacement(workingState,operation.input.nodeId,"unknown-node");
+        if (prior.ok) formerPaperParent = prior.record.parentId;
+        result = prior.ok ? await move(workingBase,operation.input.nodeId,operation.input.fromIndex,operation.input.newParentId,operation.input.toIndex) : prior;
+      } else if (operation.type === "paper-connect") {
+        const prior = await paperPayload(workingState,operation.input.nodeId);
+        result = prior && paperLinks(prior) ? await editPayload(workingBase,operation.input.nodeId,{...prior,[paperRelationKey]:[...paperLinks(prior),operation.input.targetId]}) : fail("invalid-content-record");
+      } else if (operation.type === "payload")
         result = await editPayload(workingBase, operation.input.nodeId, operation.input.payload);
       else if (operation.type === "move")
         result = await move(workingBase, operation.input.nodeId, operation.input.fromIndex, operation.input.newParentId, operation.input.toIndex);
@@ -1925,6 +2038,10 @@
         edition.touched.add(operation.input.nodeId);
         if (operation.type === "insert" && operation.input.parentId !== "root")
           edition.touched.add(operation.input.parentId);
+        if (operation.type === "paper-subordinate") {
+          if (formerPaperParent && formerPaperParent !== "root") edition.touched.add(formerPaperParent);
+          edition.touched.add(operation.input.newParentId);
+        }
       }
       if (!result.candidate) {
         if (finalCandidate) semanticTransitions.delete(finalCandidate);

@@ -714,6 +714,11 @@
     const saveNew = button(bar, "save & new");
     saveNew.title = context ? "Save this thought and begin another in the same context"
       : "Save this thought and begin a fresh Paper";
+    const subordinateHere = button(bar, "Subordinate selected to current thought");
+    const connectHere = button(bar, "Connect selected to current thought");
+    subordinateHere.hidden = connectHere.hidden = true;
+    const connectionSummary = make("span",bar,"paperConnectionSummary");
+    connectionSummary.hidden = true;
     const returnFlow = button(bar, "Return to Flow");
     returnFlow.hidden = true;
     const close = button(bar, "Tree");
@@ -758,7 +763,7 @@
     const discard = button(decision, "Exit without saving");
     const cancel = button(decision, "Go back to editing");
     const s = { payload: { ...payload }, dialog, field, label, save, saveClose, saveNew, status, warning, decisionSave, discard,
-      draft: payload.text, dirty: false, busy: false, invalid: false, appliedPending: false, creating, context, creationAttempted: false, besideAnchor: null, copySource: null, copyPlacement: null };
+      draft: payload.text, dirty: false, busy: false, invalid: false, appliedPending: false, creating, context, creationAttempted: false, besideAnchor: null, copySource: null, copyPlacement: null, semanticPending: false };
     const owns = () => integratedPaper === s && dialog.isConnected && dialog.open;
     let historyLimit = 2, earlierExtra = 0, laterExtra = 0;
     // Native content sizing keeps selection and IME composition in one textarea.
@@ -906,6 +911,7 @@
       for (const row of selectedRows.keys()) showSelected(row,false);
       selectedRows.clear();
       selectionScope = null;
+      refreshSemanticControls();
     }
     function groupRowCurrent(row,entry,scope) {
       return scope && historyScope() === scope && !page.dataset.paperBeside
@@ -928,6 +934,155 @@
         selectionScope = scope;
         selectedRows.set(row,entry); showSelected(row,true);
       }
+      refreshSemanticControls();
+    }
+    // Semantic organisation uses a separate explicit action. Spatial lift and
+    // placement never call this path. No target is inferred from geometry.
+    function refreshSemanticControls() {
+      subordinateHere.hidden = connectHere.hidden = !selectedRows.size || s.creating;
+      for (const row of page.querySelectorAll(".paperSpatialRow")) {
+        const hidden = !selectedRows.size || selectedRows.has(row);
+        for (const action of row.querySelectorAll(".paperSemanticAction")) action.hidden = hidden;
+      }
+    }
+    const semanticLinks = node => {
+      if (!Object.hasOwn(node,"paperConnectedTo")) return [];
+      const links = node.paperConnectedTo;
+      return Array.isArray(links) && links.length <= 128
+        && links.every(id=>navigationId(id,80) && id!=="root")
+        && new Set(links).size===links.length ? links : null;
+    };
+    function semanticPlan(kind,targetId,targetRow,targetEntry) {
+      const scope = historyScope();
+      if (!scope || s.dirty || s.appliedPending || !selectionCurrent(scope)
+          || !["paper-subordinate","paper-connect"].includes(kind)
+          || typeof recordPaperSemanticBatch !== "function" || typeof sortNodesForParent !== "function") return null;
+      const map = new Map(state.nodes.map(node=>[node.id,node]));
+      if (map.size !== state.nodes.length) return null;
+      function endpoint(id) {
+        const node = map.get(id);
+        if (!node || popoutTarget().getById(id)!==node || isManagedSystemBucketNode(node) || !semanticLinks(node)) return null;
+        const p = popoutModel().buildPayload(node);
+        return !p.readOnly && ["v2","details"].includes(p.contentKind) && p.originalUpdatedAt
+          && !validateSourceIdentity(p) && paperNavigationScope(p)===scope ? node : null;
+      }
+      if (targetRow ? !currentSpatialRow(targetRow,targetEntry) || targetEntry.dataset.paperHistoryId!==targetId
+          : s.creating || s.payload.id!==targetId || !endpoint(targetId)
+            || endpoint(targetId).updatedAt!==s.payload.originalUpdatedAt) return null;
+      if (!endpoint(targetId)) return null;
+      const ids = [...page.querySelectorAll(".paperSpatialRow")].filter(row=>selectedRows.has(row))
+        .map(row=>selectedRows.get(row).dataset.paperHistoryId);
+      const chosen = new Set(ids);
+      if (ids.length !== selectedRows.size || chosen.size!==ids.length || chosen.has(targetId)) return null;
+      const next = new Map(), operations = [];
+      function change(id,values) { next.set(id,{...(next.get(id)||map.get(id)),...values}); }
+      function parentChain(id) {
+        const chain = new Set([id]);
+        let parent = endpoint(id)?.parentId;
+        while (parent && parent!=="root") {
+          if (chain.has(parent) || !endpoint(parent)) return null;
+          chain.add(parent); parent=endpoint(parent).parentId;
+        }
+        return parent==="root" ? chain : null;
+      }
+      if (kind === "paper-subordinate") {
+        const destinationChain = parentChain(targetId);
+        if (!destinationChain || ids.some(id=>destinationChain.has(id))) return null;
+        const siblings = new Map();
+        function children(parent) {
+          if (!siblings.has(parent)) {
+            const nodes = sortNodesForParent(parent);
+            if (nodes.some(isManagedSystemBucketNode)) return null;
+            siblings.set(parent,nodes.map(node=>node.id));
+          }
+          return siblings.get(parent);
+        }
+        const destination = children(targetId);
+        if (!destination) return null;
+        for (const id of ids) {
+          const node = endpoint(id), chain = parentChain(id);
+          if (!node || !chain || node.parentId===targetId || [...chain].some(parent=>parent!==id && chosen.has(parent))) return null;
+          const source = children(node.parentId);
+          if (!source || !source.includes(id)) return null;
+          const fromIndex = source.indexOf(id), toIndex = destination.length;
+          operations.push({type:kind,input:{nodeId:id,fromIndex,newParentId:targetId,toIndex}});
+          source.splice(fromIndex,1); destination.push(id);
+          change(id,{parentId:targetId});
+        }
+        for (const children of siblings.values()) children.forEach((id,index)=>change(id,{order:1001+index}));
+      } else {
+        const visiting = new Set(), visited = new Set();
+        function walk(id) {
+          if (chosen.has(id) || visiting.has(id)) return false;
+          if (visited.has(id)) return true;
+          if (visiting.size+visited.size>=512) return false;
+          const node=endpoint(id);
+          if (!node) return false;
+          visiting.add(id);
+          for (const next of semanticLinks(node)) if (!walk(next)) return false;
+          visiting.delete(id); visited.add(id); return true;
+        }
+        if (!walk(targetId)) return null;
+        for (const id of ids) {
+          const node = endpoint(id), links = node && semanticLinks(node);
+          if (!links || links.includes(targetId) || links.length>=128) return null;
+          operations.push({type:kind,input:{nodeId:id,targetId}});
+          change(id,{paperConnectedTo:[...links,targetId]});
+        }
+      }
+      return {scope,ids,operations,nextNodes:state.nodes.map(node=>next.get(node.id)||node),
+        // Compare the entire local plan again after explicit confirmation.
+        stamp:JSON.stringify([operations,ids.map(id=>endpoint(id)),endpoint(targetId)])};
+    }
+    function organiseSelected(kind,targetId,targetRow=null,targetEntry=null) {
+      endLift();
+      const planned = semanticPlan(kind,targetId,targetRow,targetEntry);
+      if (!planned) { setStatusText("Organisation refused — no changes made.","failed"); return; }
+      const verb = kind==="paper-subordinate" ? "Subordinate" : "Connect";
+      if (!global.confirm(verb+" "+planned.ids.length+" selected thought(s) to this thought and save?")) return;
+      const current = semanticPlan(kind,targetId,targetRow,targetEntry);
+      if (!current || current.scope!==planned.scope || current.stamp!==planned.stamp
+          || !recordPaperSemanticBatch(current.nextNodes,current.operations)) {
+        setStatusText("Organisation no longer current — no changes made.","failed"); return;
+      }
+      s.semanticPending = true;
+      s.appliedPending = true;
+      field.readOnly = true;
+      void savePaper(false);
+    }
+    subordinateHere.addEventListener("click",()=>organiseSelected("paper-subordinate",s.payload.id));
+    connectHere.addEventListener("click",()=>organiseSelected("paper-connect",s.payload.id));
+    function refreshConnectionPresentation(scope) {
+      // Only describe links to presently displayed, lawfully resolved endpoints.
+      const visible = new Map();
+      const rows = [...page.querySelectorAll(".paperSpatialRow")];
+      // Avoid extra owner-scope resolution on ordinary pages with no links.
+      if (!state.nodes.some(node=>node && Object.hasOwn(node,"paperConnectedTo"))) {
+        for (const el of [connectionSummary,...rows.map(row=>row.querySelector(".paperConnectionSummary"))]) {
+          if (el) { el.textContent=""; el.hidden=true; }
+        }
+        return;
+      }
+      for (const row of rows) {
+        const entry=row.querySelector(".paperHistoryEntry");
+        if (entry && currentSpatialRow(row,entry)) visible.set(entry.dataset.paperHistoryId,entry.getAttribute("aria-label").slice("Edit earlier thought: ".length));
+      }
+      if (!s.creating && historyScope()===scope) {
+        const node=popoutTarget().getById(s.payload.id);
+        if (node && !isManagedSystemBucketNode(node)) {
+          const p=popoutModel().buildPayload(node);
+          if (!p.readOnly && !validateSourceIdentity(p) && paperNavigationScope(p)===scope) visible.set(node.id,p.title);
+        }
+      }
+      function show(element,id) {
+        const node=visible.has(id) && popoutTarget().getById(id);
+        const links=node && semanticLinks(node);
+        const names=links ? links.filter(target=>visible.has(target)).map(target=>visible.get(target)) : [];
+        element.textContent=names.length ? "Connected to: "+names.join("; ") : "";
+        element.hidden=!names.length;
+      }
+      for (const row of rows) show(row.querySelector(".paperConnectionSummary"),row.querySelector(".paperHistoryEntry").dataset.paperHistoryId);
+      show(connectionSummary,s.creating ? "" : s.payload.id);
     }
     function groupCurrent(lift) {
       return lift.group && selectionCurrent(lift.scope)
@@ -1263,6 +1418,9 @@
       later.hidden = true;
       writeNew.hidden = true;
       field.removeAttribute("data-paper-current-id");
+      connectionSummary.textContent="";
+      connectionSummary.hidden=true;
+      subordinateHere.hidden=connectHere.hidden=true;
     }
     s.clearHistory = clearHistory;
     function refreshHistory() {
@@ -1338,8 +1496,14 @@
           select.type = "button";
           select.setAttribute("aria-label","Select thought");
           select.setAttribute("aria-pressed","false");
-          select.title = "Select or deselect for grouped movement";
+          select.title = "Select or deselect for movement or deliberate organisation";
           select.addEventListener("click",() => toggleSelection(row,entry));
+          for (const [kind,title] of [["paper-subordinate","Subordinate selected here"],["paper-connect","Connect selected here"]]) {
+            const action=button(row.querySelector(".paperLayoutControls"),title);
+            action.classList.add("paperSemanticAction"); action.hidden=true;
+            action.addEventListener("click",()=>organiseSelected(kind,value.id,row,entry));
+          }
+          const relation=make("span",row,"paperConnectionSummary"); relation.hidden=true;
           const copy = make("button",row.querySelector(".paperLayoutControls"),"paperCopyThought","Copy");
           copy.type = "button";
           copy.setAttribute("aria-label","Copy thought");
@@ -1374,6 +1538,8 @@
       applyBeside(requestedAnchor);
       applyCopyPlacement(scope);
       if (selectedRows.size && !selectionCurrent(scope)) clearSelection();
+      refreshSemanticControls();
+      refreshConnectionPresentation(scope);
     }
     s.refreshHistory = refreshHistory;
     function openCopyDraft(id,placement) {
@@ -1553,7 +1719,11 @@
       setStatusText("saving…");
       let result;
       try {
-        result = s.creating ? await saveNewPaper(s) : await applyAndSave({
+        if (s.semanticPending) {
+          const exported=await exportTree({downloadFallback:false,returnDetails:true});
+          result={ok:exported?.ok===true,exported:exported?.ok===true,applied:true,
+            sourceIdentity:exported?.sourceIdentity,reason:exported?.reason};
+        } else result = s.creating ? await saveNewPaper(s) : await applyAndSave({
           ...s.payload, text: s.draft, body: s.draft, updatedAt: new Date().toISOString()
         }, { exportOptions: { downloadFallback: false } });
       } catch (_error) { result = { ok: false, reason: "write-failed" }; }
@@ -1572,11 +1742,12 @@
       refreshIntegratedPaperAuthority();
       close.disabled = filter.disabled = false;
       if (s.invalid) return;
-      field.readOnly = false;
+      field.readOnly = s.semanticPending && !(result?.ok && result.exported);
       save.disabled = saveClose.disabled = saveNew.disabled = false;
       if (result?.ok && (result.exported || result.reason === "unchanged")) {
         s.dirty = false;
         s.appliedPending = false;
+        s.semanticPending = false;
         setStatusText(result.exported ? "saved" : "no changes", result.exported ? "saved" : "");
         if (result.exported === true) rememberSavedPaperPosition(s,savedCaret);
         refreshHistory();

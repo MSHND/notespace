@@ -1225,9 +1225,9 @@ async function runWritingWitness(t,hosted,paper=false){
   if(paper)await runPaperWitness(browser,origin,aFresh,prf,sql,pocket,root,child,canonB);
 }
 
-async function readPaperCanon(page,pocket,includeCaptureTimes=false,includeCopyProvenance=false) {
+async function readPaperCanon(page,pocket,includeCaptureTimes=false,includeCopyProvenance=false,includeSemantic=false) {
   // Independent accepted-content read, not the Save controller's cached state.
-  return page.evaluate(async ({id,includeCaptureTimes,includeCopyProvenance}) => {
+  return page.evaluate(async ({id,includeCaptureTimes,includeCopyProvenance,includeSemantic}) => {
     await PocketSyncDeviceStore.open();
     const record = await PocketSyncDeviceStore.readPocket(id);
     const bundle = await PocketSyncCrypto.openMasterKeyBundle(record.deviceEnvelope.record,
@@ -1249,8 +1249,12 @@ async function readPaperCanon(page,pocket,includeCaptureTimes=false,includeCopyP
       snapshot.versionTimes=Object.fromEntries(result.document.nodes.map(n=>[n.id,n.updatedAt||null]));
       snapshot.nodeKeys=Object.fromEntries(result.document.nodes.map(n=>[n.id,Object.keys(n).sort()]));
     }
+    if(includeSemantic) {
+      snapshot.connections=Object.fromEntries(result.document.nodes.map(n=>[n.id,n.paperConnectedTo||[]]));
+      snapshot.orders=Object.fromEntries(result.document.nodes.map(n=>[n.id,n.order]));
+    }
     return snapshot;
-  },{id:pocket,includeCaptureTimes,includeCopyProvenance});
+  },{id:pocket,includeCaptureTimes,includeCopyProvenance,includeSemantic});
 }
 
 async function paperIntegratedObservation(page,phase){
@@ -2509,6 +2513,167 @@ async function runContinuousPaper(client,sql,pocket,baseline,reopen){
   assert.equal(await groupSecond.getAttribute("data-paper-y"),"32");
   assert.deepEqual(await readPaperCanon(page,pocket,true,true),groupBaseline);
   assert.equal(client.responses.slice(groupOffset).filter(x=>x.route===ROUTES.compareAndSetShadowHead).length,0);
+  assert.equal(await page.evaluate(()=>hasPocketUnsavedChanges()),false);
+
+  // Paper16: explicit semantic commands, one accepted group, no inferred meaning.
+  const semanticBefore=await readPaperCanon(page,pocket,true,true,true);
+  const semanticOffset=client.responses.length;
+  const semanticLayout=await page.evaluate(()=>localStorage.getItem("pocket.paper.layout.v1"));
+  const subordinate=surface.getByRole("button",{name:"Subordinate selected to current thought",exact:true});
+  const connect=surface.getByRole("button",{name:"Connect selected to current thought",exact:true});
+  assert.equal(await field.getAttribute("data-paper-current-id"),copyId);
+  assert.notEqual(semanticBefore.nodes.find(n=>n.id===anchorId).parentId,newId);
+  assert.notEqual(semanticBefore.nodes.find(n=>n.id===newId).parentId,anchorId);
+  await selectA.click(); await selectB.click();
+  assert.equal(await subordinate.isVisible(),true);
+  page.once("dialog",d=>d.dismiss());
+  await subordinate.click();
+  assert.deepEqual(await readPaperCanon(page,pocket,true,true,true),semanticBefore);
+  assert.equal(client.responses.slice(semanticOffset).filter(x=>x.route===ROUTES.compareAndSetShadowHead).length,0);
+  const semanticDraft=copyOriginal.text+"\nFictional dirty semantic draft.";
+  await field.fill(semanticDraft);
+  await subordinate.click();
+  assert.equal(await field.inputValue(),semanticDraft);
+  assert.match(await surface.locator("#paperSaveState").textContent(),/Organisation refused/);
+  assert.deepEqual(await readPaperCanon(page,pocket,true,true,true),semanticBefore);
+  await surface.getByRole("button",{name:"Close editor",exact:true}).click();
+  await surface.getByRole("button",{name:"Exit without saving",exact:true}).click();
+  await surface.waitFor({state:"hidden"});
+  await reopen();
+  for(let i=0;i<12 && await anchorRow.count()===0 && await more.isVisible();i++) await more.click();
+  await selectA.click(); await selectB.click();
+  page.once("dialog",d=>d.accept());
+  await subordinate.click();
+  await surface.locator("#paperSaveState.saved").waitFor({state:"visible",timeout:45000});
+  const moveCalls=client.responses.slice(semanticOffset).filter(x=>x.route===ROUTES.compareAndSetShadowHead);
+  assert.equal(moveCalls.length,1);
+  assert.equal(moveCalls[0].response.status(),200);
+  const movedHead=await observeRestrictedReceipt(sql,pocket,moveCalls[0].response.request().postDataJSON());
+  const moved=await readPaperCanon(page,pocket,true,true,true);
+  assert.deepEqual(moved.head,movedHead);
+  assert.equal(movedHead.revision,semanticBefore.head.revision+1);
+  assert.deepEqual(moved.nodes.map(n=>n.id).sort(),semanticBefore.nodes.map(n=>n.id).sort());
+  const chosenIds=new Set([anchorId,newId]);
+  for(const node of semanticBefore.nodes) {
+    assert.deepEqual(moved.nodes.find(n=>n.id===node.id),chosenIds.has(node.id)?{...node,parentId:copyId}:node);
+  }
+  assert.deepEqual(moved.captureTimes,semanticBefore.captureTimes);
+  assert.deepEqual(moved.copyProvenance,semanticBefore.copyProvenance);
+  assert.deepEqual(moved.versionTimes,semanticBefore.versionTimes);
+  assert.deepEqual(moved.connections,semanticBefore.connections);
+  const changedUnits=new Set([anchorId,newId,copyId,...semanticBefore.nodes.filter(n=>chosenIds.has(n.id)).map(n=>n.parentId).filter(id=>id!=="root")]);
+  assert.deepEqual(moved.metadata.lastChange.effects.map(x=>x.nodeId).sort(),[...changedUnits].sort());
+  for(const prior of semanticBefore.metadata.units) {
+    const current=moved.metadata.units.find(u=>u.nodeId===prior.nodeId);
+    assert.equal(current.unitId,prior.unitId);
+    if(changedUnits.has(prior.nodeId)) assert.notEqual(current.versionId,prior.versionId);
+    else assert.deepEqual(current,prior);
+  }
+  assert.equal(await page.evaluate(()=>localStorage.getItem("pocket.paper.layout.v1")),semanticLayout);
+  assert.equal(await field.inputValue(),copyOriginal.text);
+  for(let i=0;i<12 && await anchorRow.count()===0 && await more.isVisible();i++) await more.click();
+  await selectA.click(); await selectB.click();
+  const connectOffset=client.responses.length;
+  page.once("dialog",d=>d.accept());
+  await connect.click();
+  await surface.locator("#paperSaveState.saved").waitFor({state:"visible",timeout:45000});
+  const connectionCalls=client.responses.slice(connectOffset).filter(x=>x.route===ROUTES.compareAndSetShadowHead);
+  assert.equal(connectionCalls.length,1);
+  assert.equal(connectionCalls[0].response.status(),200);
+  const connectedHead=await observeRestrictedReceipt(sql,pocket,connectionCalls[0].response.request().postDataJSON());
+  const connected=await readPaperCanon(page,pocket,true,true,true);
+  assert.deepEqual(connected.head,connectedHead);
+  assert.equal(connectedHead.revision,moved.head.revision+1);
+  assert.deepEqual(connected.nodes,moved.nodes);
+  assert.deepEqual(connected.orders,moved.orders);
+  assert.deepEqual(connected.captureTimes,moved.captureTimes);
+  assert.deepEqual(connected.copyProvenance,moved.copyProvenance);
+  assert.deepEqual(connected.versionTimes,moved.versionTimes);
+  for(const [id,links] of Object.entries(moved.connections)) {
+    assert.deepEqual(connected.connections[id],chosenIds.has(id)?[...links,copyId]:links);
+  }
+  assert.deepEqual(connected.metadata.lastChange.effects.map(x=>x.nodeId).sort(),[anchorId,newId].sort());
+  for(const prior of moved.metadata.units) {
+    const current=connected.metadata.units.find(u=>u.nodeId===prior.nodeId);
+    assert.equal(current.unitId,prior.unitId);
+    if(chosenIds.has(prior.nodeId)) assert.notEqual(current.versionId,prior.versionId);
+    else assert.deepEqual(current,prior);
+  }
+  assert.equal(await page.evaluate(()=>localStorage.getItem("pocket.paper.layout.v1")),semanticLayout);
+  const semanticReopenOffset=client.responses.length;
+  await surface.getByRole("button",{name:"Close editor",exact:true}).click();
+  await surface.waitFor({state:"hidden"});
+  await reopen();
+  for(let i=0;i<12 && await anchorRow.count()===0 && await more.isVisible();i++) await more.click();
+  assert.deepEqual(await readPaperCanon(page,pocket,true,true,true),connected);
+  assert.match(await anchorRow.locator(".paperConnectionSummary").textContent(),/Connected to:/);
+  await anchorRow.locator(".paperHistoryEntry").click();
+  const copyRow=surface.locator(".paperSpatialRow").filter({has:page.locator('[data-paper-history-id='+JSON.stringify(copyId)+']')});
+  for(let i=0;i<12 && await copyRow.count()===0 && await later.isVisible();i++) await later.click();
+  await copyRow.getByRole("button",{name:"Select thought",exact:true}).click();
+  await subordinate.click();
+  assert.match(await surface.locator("#paperSaveState").textContent(),/Organisation refused/);
+  await connect.click();
+  assert.match(await surface.locator("#paperSaveState").textContent(),/Organisation refused/);
+  assert.deepEqual(await readPaperCanon(page,pocket,true,true,true),connected);
+  assert.equal(client.responses.slice(semanticReopenOffset).filter(x=>x.route===ROUTES.compareAndSetShadowHead).length,0);
+  assert.equal(await page.evaluate(()=>hasPocketUnsavedChanges()),false);
+
+  // Independent core preparation negatives, never published. A rejected
+  // second group member cannot make the first member authoritative.
+  const rejected=await page.evaluate(async({id,source,target,other})=>{
+    await PocketSyncDeviceStore.open();
+    const record=await PocketSyncDeviceStore.readPocket(id);
+    const bundle=await PocketSyncCrypto.openMasterKeyBundle(record.deviceEnvelope.record,
+      record.deviceWrappingKey,record.deviceEnvelope.context,[],{semanticAuthority:true});
+    const service=PocketSyncRemoteClient.createObjectHeadService({transport:
+      PocketSyncRemoteClient.createBrowserJsonTransport({serviceRoot:"/pocket-sync/v1"})});
+    const opened=await PocketStarlingRemoteOpenShadow.createRemoteOpener({objectHeadService:service,
+      operationIdFactory:()=>crypto.randomUUID()}).openRemote({masterKey:bundle.masterKey,
+      context:{syncedPocketId:id},semanticAuthority:bundle.semanticAuthority});
+    if(opened.outcome!=="opened") throw new Error("Independent semantic rejection base unavailable");
+    const accepted=await PocketStarlingMaterializeShadow.materializeAccepted(opened.session);
+    if(!accepted.ok) throw new Error("Independent semantic rejection Canon unavailable");
+    const document=accepted.document, core=PocketStarlingLogicalEditShadow;
+    const dataExtras={...document.dataExtras}; delete dataExtras[core.WE01_CANON_KEY];
+    const projection={source:{schema:document.schema,writtenAt:document.writtenAt},
+      tombstones:document.tombstones,rootExtras:document.rootExtras,dataExtras};
+    const editor=await PocketStarlingRemoteEditShadow.createEditor({opened:{outcome:"opened",head:opened.head,session:opened.session},
+      masterKey:bundle.masterKey,context:{syncedPocketId:id},semanticAuthority:bundle.semanticAuthority});
+    const sourceNode=document.nodes.find(n=>n.id===source);
+    const ordinary={type:"move",input:{nodeId:source,fromIndex:sourceNode.order,newParentId:other,toIndex:0}};
+    const cycle={type:"paper-subordinate",input:{nodeId:target,fromIndex:0,newParentId:source,toIndex:0}};
+    const linkCycle={type:"paper-connect",input:{nodeId:target,targetId:source}};
+    const unknown={type:"paper-connect",input:{nodeId:"fictional-missing-paper16",targetId:other}};
+    const validFirst={type:"paper-connect",input:{nodeId:source,targetId:other}};
+    const raw={...sourceNode}; delete raw.id; delete raw.parentId; delete raw.order; delete raw.paperConnectedTo;
+    const dropLink={type:"payload",input:{nodeId:source,payload:raw}};
+    const outcome=[];
+    for(const operations of [[ordinary],[cycle],[linkCycle],[validFirst,unknown],[dropLink]]) {
+      const result=await editor.prepareWorkingSet(operations,projection,{changeId:core.reserveWorkingEditionChange()});
+      outcome.push({ok:result.ok===true,outcome:result.outcome||null,reason:result.reason||null});
+    }
+    return outcome;
+  },{id:pocket,source:anchorId,target:copyId,other:newId});
+  assert.equal(rejected.length,5);
+  assert.ok(rejected.every(x=>!x.ok && x.outcome===null && x.reason==="working-edition-operation-not-admitted"));
+  assert.deepEqual(await readPaperCanon(page,pocket,true,true,true),connected);
+  assert.equal(client.responses.slice(semanticReopenOffset).filter(x=>x.route===ROUTES.compareAndSetShadowHead).length,0);
+
+  // Normal text editing continues to preserve accepted link metadata.
+  const semanticEditOffset=client.responses.length;
+  const editedText=(await field.inputValue())+"\nFictional connected thought edit.";
+  await field.fill(editedText);
+  await surface.getByRole("button",{name:"save",exact:true}).click();
+  await surface.locator("#paperSaveState.saved").waitFor({state:"visible",timeout:45000});
+  const edited=await readPaperCanon(page,pocket,true,true,true);
+  assert.equal(edited.nodes.find(n=>n.id===anchorId).text,editedText);
+  assert.deepEqual(edited.connections,connected.connections);
+  assert.deepEqual(edited.captureTimes,connected.captureTimes);
+  assert.deepEqual(edited.copyProvenance,connected.copyProvenance);
+  assert.deepEqual(edited.orders,connected.orders);
+  assert.equal(edited.head.revision,connected.head.revision+1);
+  assert.equal(client.responses.slice(semanticEditOffset).filter(x=>x.route===ROUTES.compareAndSetShadowHead).length,1);
   assert.equal(await page.evaluate(()=>hasPocketUnsavedChanges()),false);
 }
 
