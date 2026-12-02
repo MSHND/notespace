@@ -3,14 +3,14 @@ name: Pocket Paper fictional
 on:
   push:
     branches:
-      - development/paper-first-20261130
+      - verification/we01-hosted-paper16-20261202
 
 permissions:
   contents: read
 
 jobs:
   paper-fictional:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/development/paper-first-20261130' && github.event.head_commit.message == 'POCKET-PAPER-SEMANTIC-RUN-1'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/verification/we01-hosted-paper16-20261202' && github.event.head_commit.message == 'POCKET-INTEGRATED-HOSTED-PAPER16-RUN-1'
     name: Pocket Paper fictional
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -19,6 +19,8 @@ jobs:
       matrix:
         include:
           - witness: paper
+            database: pocket_we01_research
+          - witness: hosted-policy
             database: pocket_we01_research
     permissions:
       contents: read
@@ -57,12 +59,21 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$WE01_SHA"
-          case "$(git log -1 --format=%B)" in POCKET-PAPER-SEMANTIC-RUN-1) ;; *) exit 1 ;; esac
+          test "$(git rev-parse HEAD^)" = "4081d392348efebdcb147c020c9929d9314d1389"
+          test "$(git rev-list --parents -n 1 HEAD | wc -w)" = 2
+          test "$(git diff --name-only HEAD^ HEAD)" = ".github/workflows/pocket-paper-fictional.yml"
+          test "$(git hash-object -- 'sync-service/pocket-sync-server-config.js')" = "a126f37cf553e0b55bcb897a2cd4dff70841424c"
+          test "$(git hash-object -- 'pocket-research/2026-11-29/WORKING-EDITION/we01-browser-postgres.test.js')" = "fb42855a0b0ddc8775bd5546db50e4b363d8d2fe"
+          test "$(git hash-object -- 'pocket-research/2026-11-29/WORKING-EDITION/hosted-prep/guard.sh')" = "2d3c7740cdb13a2cac5e3705a99766706042e31a"
+          test "$(git hash-object -- 'pocket-research/2026-11-29/WORKING-EDITION/hosted-prep/app-stage.sh')" = "d511d3d15d6d962cef1045154cf02aaeb3e2913f"
+          test "$(git hash-object -- '.github/workflows/pocket-check.yml')" = "df3d032cb70f49d372aa9b2af869045baf7b41d0"
+          printf 'WE01_INTEGRATED_SOURCE_PINS=PASS\n'
+          case "$(git log -1 --format=%B)" in POCKET-INTEGRATED-HOSTED-PAPER16-RUN-1) ;; *) exit 1 ;; esac
           test "$(git rev-parse --is-shallow-repository)" = false
           test -z "$(git status --porcelain)"
           case "$(node --version)" in v24.*) ;; *) exit 1 ;; esac
           case "$WE01_WITNESS:$WE01_DB" in
-            paper:pocket_we01_research) ;;
+            paper:pocket_we01_research|hosted-policy:pocket_we01_research) ;;
             *) exit 1 ;;
           esac
           test -n "$WE01_PG_CONTAINER"
@@ -82,6 +93,704 @@ jobs:
       - name: Install established browser test dependency
         if: matrix.witness != 'native'
         run: npm install --no-save --package-lock=false --ignore-scripts --no-audit --no-fund playwright-core@1.55.0
+
+      - name: Verify exact hosted package and mocked dispatch only
+        if: matrix.witness == 'hosted-policy'
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+          tmp="$(mktemp -d "$RUNNER_TEMP/we01-hosted-guard.XXXXXXXX")"
+          trap 'rm -rf -- "$tmp"' EXIT
+          repo="$PWD"
+          real_node="$(command -v node)"
+          test -x "$real_node"
+          test -x /bin/bash
+          test -x /bin/date
+          mkdir "$tmp/bin"
+          root=pocket-research/2026-11-29/WORKING-EDITION
+          test ! -e /etc/secrets/we01-observer-bootstrap.json
+          test ! -e we01-observer-bootstrap.json
+          node --check sync-service/pocket-sync-server-config.js
+          node --check "$root/we01-browser-postgres.test.js"
+          bash -n "$root/hosted-prep/guard.sh"
+          bash -n "$root/hosted-prep/app-stage.sh"
+          cat >"$tmp/build.command" <<'WE01_COMMAND_BUILD_END'
+          bash -c 'set -euo pipefail; set +x; fail(){ printf '\''WE01_BUILD_FAIL=%s\n'\'' "$1" >&2; exit 1; }; [[ "${WE01_EXPECTED_SHA:-}" == 4081d392348efebdcb147c020c9929d9314d1389 ]] || fail EXPECTED_SHA; [[ "${RENDER_GIT_COMMIT:-}" == "$WE01_EXPECTED_SHA" ]] || fail PROVIDER_COMMIT; version=$(node --version 2>/dev/null) || fail NODE_UNAVAILABLE; [[ "$version" == v24.14.1 ]] || fail NODE_VERSION; head=$(git rev-parse HEAD 2>/dev/null) || fail GIT_HEAD_UNAVAILABLE; [[ "$head" == "$WE01_EXPECTED_SHA" ]] || fail GIT_HEAD_MISMATCH; status=$(git status --porcelain --untracked-files=normal 2>/dev/null) || fail GIT_STATUS_UNAVAILABLE; [[ -z "$status" ]] || fail CHECKOUT_DIRTY; bash pocket-research/2026-11-29/WORKING-EDITION/hosted-prep/guard.sh build || fail ORIGINAL_GUARD; npm ci || fail NPM_CI; npm run check || fail STATIC_CHECK; npm run sync:production:manifest >/dev/null || fail MANIFEST; printf '\''WE01_BUILD_COMPLETE=PASS\n'\'''
+          WE01_COMMAND_BUILD_END
+          truncate -s 934 "$tmp/build.command"
+          printf '%s  %s\n' '43743c7de158a18a3f47e59ef99354bbfa06a351ff7617ec90cf6001b4fa9d57' "$tmp/build.command" | sha256sum -c --status
+          bash -n "$tmp/build.command"
+          cat >"$tmp/predeploy.command" <<'WE01_COMMAND_PREDEPLOY_END'
+          bash -c 'set -euo pipefail; set +x; case "${WE01_APP_STAGE:?}" in inert) exec bash pocket-research/2026-11-29/WORKING-EDITION/hosted-prep/app-stage.sh predeploy;; active) ;; *) exit 64;; esac; set -euo pipefail; set +x; bash pocket-research/2026-11-29/WORKING-EDITION/hosted-prep/guard.sh artifact; [[ "${RENDER_SERVICE_TYPE:-}" == web && "${RENDER_GIT_BRANCH:-}" == candidate/we01-hosted-paper16-20261202 && "${RENDER_SERVICE_ID:-}" == "${WE01_EXPECTED_APP_SERVICE_ID:?}" && "$RENDER_SERVICE_ID" != srv-da4nbjjtqb8s738cljkg ]]; [[ "${RENDER_EXTERNAL_HOSTNAME:-}" =~ ^pocket-we01-fictional(-[a-z0-9]+)?\.onrender\.com$ && "${RENDER_EXTERNAL_URL:-}" == "${WE01_EXPECTED_APP_ORIGIN:?}" && "$RENDER_EXTERNAL_URL" == "https://$RENDER_EXTERNAL_HOSTNAME" && "${POCKET_SYNC_TRUSTED_ORIGIN:?}" == "$RENDER_EXTERNAL_URL" && "${POCKET_SYNC_RP_ID:?}" == "$RENDER_EXTERNAL_HOSTNAME" ]]; expiry=$(date -u -d "${POCKET_WE01_HOSTED_EXPIRES_AT:?}" +%s); now=$(date -u +%s); (( expiry>now && expiry-now<=5400 )); node -e '\''try{const c=require("./sync-service/pocket-sync-server-config.js").createProductionServerConfig({environment:process.env});if(!c.hostedFictional)process.exit(1)}catch{process.exit(1)}'\''; npm run sync:db:migrate'
+          WE01_COMMAND_PREDEPLOY_END
+          truncate -s 1221 "$tmp/predeploy.command"
+          printf '%s  %s\n' '72d3f3e3812b5246437d64ec624834882b8b497ec35a84e3ff89f4cb1e41a14b' "$tmp/predeploy.command" | sha256sum -c --status
+          bash -n "$tmp/predeploy.command"
+          cat >"$tmp/start.command" <<'WE01_COMMAND_START_END'
+          bash -c 'set -euo pipefail; set +x; case "${WE01_APP_STAGE:?}" in inert) exec bash pocket-research/2026-11-29/WORKING-EDITION/hosted-prep/app-stage.sh start;; active) ;; *) exit 64;; esac; set -euo pipefail; set +x; bash pocket-research/2026-11-29/WORKING-EDITION/hosted-prep/guard.sh artifact; [[ "${RENDER_SERVICE_TYPE:-}" == web && "${RENDER_GIT_BRANCH:-}" == candidate/we01-hosted-paper16-20261202 && "${RENDER_SERVICE_ID:-}" == "${WE01_EXPECTED_APP_SERVICE_ID:?}" && "$RENDER_SERVICE_ID" != srv-da4nbjjtqb8s738cljkg ]]; [[ "${RENDER_EXTERNAL_HOSTNAME:-}" =~ ^pocket-we01-fictional(-[a-z0-9]+)?\.onrender\.com$ && "${RENDER_EXTERNAL_URL:-}" == "${WE01_EXPECTED_APP_ORIGIN:?}" && "$RENDER_EXTERNAL_URL" == "https://$RENDER_EXTERNAL_HOSTNAME" && "${POCKET_SYNC_TRUSTED_ORIGIN:?}" == "$RENDER_EXTERNAL_URL" && "${POCKET_SYNC_RP_ID:?}" == "$RENDER_EXTERNAL_HOSTNAME" ]]; expiry=$(date -u -d "${POCKET_WE01_HOSTED_EXPIRES_AT:?}" +%s); now=$(date -u +%s); (( expiry>now && expiry-now<=5400 )); node -e '\''try{const c=require("./sync-service/pocket-sync-server-config.js").createProductionServerConfig({environment:process.env});if(!c.hostedFictional)process.exit(1)}catch{process.exit(1)}'\''; exec npm run sync:production'
+          WE01_COMMAND_START_END
+          truncate -s 1222 "$tmp/start.command"
+          printf '%s  %s\n' '835d07d33e37836a29f91f8bf8932da8ebf361c83966a24c0edc4949499a9a76' "$tmp/start.command" | sha256sum -c --status
+          bash -n "$tmp/start.command"
+          cat >"$tmp/hosted-smoke.js" <<'WE01_SMOKE_FIXTURE_END'
+          "use strict";
+          const assert=require("node:assert/strict");
+          const fs=require("node:fs");
+          const {execFileSync}=require("node:child_process");
+          const {chromium}=require("playwright-core");
+          const {POLICY,ROUTES}=require("../../../sync-service/pocket-sync-http-adapter.js");
+          const SERVICE_ROOT="/pocket-sync/v1";
+          async function installNativeAckFault(page) {
+            // Fault the acknowledgement of the actual native browser fetch, not a
+            // second APIRequestContext request that may change browser-only headers.
+            await page.addInitScript(({casPath}) => {
+              const nativeFetch = window.fetch.bind(window);
+              let armed = false, status = null, reason = "other";
+              const safe = new Set(["service-origin-rejected","service-request-context-invalid","service-session-invalid","service-session-expired","service-authorisation-failed","service-persistence-authority-transition-active","service-request-invalid","service-storage-failed","service-state-invalid","service-operation-reuse"]);
+              window.__we01NativeAckFault = Object.freeze({
+                arm() { armed = true; status = null; reason = "other"; },
+                stop() { armed = false; return {status, reason}; },
+              });
+              window.fetch = async (input, init) => {
+                if (!armed || typeof input !== "string" || init?.method !== "POST") return nativeFetch(input, init);
+                const url = new URL(input, location.href);
+                if (url.origin !== location.origin || url.pathname !== casPath) return nativeFetch(input, init);
+                const response = await nativeFetch(input, init);
+                status = response.status;
+                if (status !== 200) {
+                  try { const code = (await response.json())?.reason; if (safe.has(code)) reason = code; } catch (_error) {}
+                } else {
+                  try { await response.body?.cancel(); } catch (_error) {}
+                }
+                throw new TypeError("WE01 fictional acknowledgement unavailable");
+              };
+            }, {casPath: SERVICE_ROOT + ROUTES.compareAndSetShadowHead});
+          }
+
+          async function openBrowser(browser, origin, nativeAckFault = false, paperPreview = false, hosted = null) {
+            const context = await browser.newContext({ ignoreHTTPSErrors: !hosted });
+            await context.route("**/*", (route) => new URL(route.request().url()).origin === origin
+              ? route.continue() : route.abort());
+            const page = await context.newPage();
+            if (nativeAckFault) await installNativeAckFault(page);
+            const cdp = await context.newCDPSession(page);
+            await cdp.send("WebAuthn.enable");
+            const { authenticatorId } = await cdp.send("WebAuthn.addVirtualAuthenticator", {
+              options: {
+                protocol: "ctap2", ctap2Version: "ctap2_1", transport: "internal",
+                hasResidentKey: true, hasUserVerification: true, hasPrf: true,
+                automaticPresenceSimulation: true, isUserVerified: true,
+              },
+            });
+            const responses = [];
+            page.on("response", (response) => {
+              const url = new URL(response.url());
+              if (url.origin === origin && url.pathname.startsWith(SERVICE_ROOT + "/")) {
+                responses.push({ route: url.pathname.slice(SERVICE_ROOT.length), response });
+              }
+            });
+            if (hosted) {
+              const denied = await context.request.post(origin + SERVICE_ROOT + ROUTES.beginRegistration, {data:{}});
+              try { assert.equal(denied.status(),404); } finally { await denied.dispose(); }
+              const gate=await page.goto(origin+"/pocket-alpha");
+              assert.equal(gate?.status(),200);
+              assert.equal(gate.headers()["x-pocket-build"],hosted.commit);
+              await page.locator("#accessCode").fill(hosted.accessSecret);
+              await page.getByRole("button",{name:"Continue",exact:true}).click();
+              await page.waitForURL(origin+"/");
+              const gateCookies=await context.cookies(origin);
+              const alpha=gateCookies.find(x=>x.name==="__Host-pocket-alpha-access");
+              assert.ok(alpha?.secure&&alpha.httpOnly&&alpha.sameSite==="Strict"&&alpha.path==="/");
+              assert.equal(gateCookies.some(x=>x.name===POLICY.sessionCookieName),false);
+              const cross=await context.request.post(origin+SERVICE_ROOT+ROUTES.beginRegistration,{
+                headers:{origin:"https://not-the-pocket.invalid","sec-fetch-site":"same-origin"},data:{}});
+              try { assert.equal(cross.status(),403); } finally { await cross.dispose(); }
+            }
+            if (paperPreview) {
+              // Preserve the reviewed static boundary: the former query entry must
+              // remain denied. No weakening of the server or its approved asset paths.
+              const denied = await context.request.get(origin + "/?we01-fictional=1");
+              try { assert.equal(denied.status(), 404); } finally { await denied.dispose(); }
+              console.log("WE01_WRITING_ENTRY query-denied");
+            }
+            const response = await page.goto(paperPreview ? origin + "/#we01-fictional" : origin);
+            if (paperPreview) console.log("WE01_WRITING_ENTRY status=" + (response?.status() ?? "none"));
+            assert.equal(response?.status(), 200);
+            if(hosted) {
+              assert.equal(response.headers()["x-pocket-build"],hosted.commit);
+              assert.match(response.headers()["content-security-policy"],/script-src 'self'/);
+              assert.match(response.headers()["strict-transport-security"]||"",/max-age=/);
+            }
+            if (paperPreview) {
+              assert.equal(new URL(page.url()).hash, "#we01-fictional");
+              assert.equal(await page.evaluate(() => location.search === "" && workingEditionPaperPreview() === true), true);
+              assert.equal(await page.evaluate(() => canShowPocketTree()), false);
+              assert.equal(await page.locator("#pocketIntegratedPaper").count(),0);
+              console.log("WE01_WRITING_ENTRY closed-preview-ready");
+            }
+            assert.equal(await page.evaluate(() => Boolean(window.isSecureContext
+              && window.PocketSyncActiveIntegration
+              && window.PocketStarlingRealTruthAdmission)), true);
+            return { context, page, cdp, authenticatorId, responses };
+          }
+
+
+          function contents(page) {
+            return page.evaluate(() => state.nodes.slice().sort((a, b) => a.order - b.order)
+              .map(({ id, parentId, label, details }) => ({ id, parentId, label, details })));
+          }
+
+
+          async function observeEditor(page,id,phase) {
+            const observed=await page.evaluate(id=>{
+              const inputs=Array.from(document.querySelectorAll("input.labelEdit"));
+              const editor=inputs.find(input=>input.getAttribute("data-edit-id")===id);
+              return {current:state.inlineEdit.id===id,mounted:!!editor,
+                focused:!!editor&&document.activeElement===editor,
+                visible:!!editor&&editor.getClientRects().length>0&&getComputedStyle(editor).visibility==="visible",
+                single:inputs.length===1,dialog:window.PocketSyncUi?.isDialogOpen?.()===true};
+            },id);
+            console.log("WE01_EDITOR phase="+phase+" current="+observed.current+" mounted="+observed.mounted
+              +" focused="+observed.focused+" visible="+observed.visible+" single="+observed.single+" dialog="+observed.dialog);
+            return observed;
+          }
+          async function typeAndCommit(page, id, text) {
+            const input = page.locator("input.labelEdit[data-edit-id="+JSON.stringify(id)+"]").filter({ visible: true });
+            try {
+              await input.waitFor({ state: "visible" });
+              assert.equal(await input.getAttribute("data-edit-id"), id);
+              await input.fill(text);
+              // Let already queued navigation/focus callbacks settle before Enter.
+              // Do not refocus, refill, or retry: prove the same visible editor survived.
+              await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+              const ready=await observeEditor(page,id,"before-enter");
+              assert.deepEqual(ready,{current:true,mounted:true,focused:true,visible:true,single:true,dialog:false});
+              assert.equal(await input.inputValue(),text);
+              await input.press("Enter");
+            } catch(error) {
+              await observeEditor(page,id,"failure").catch(()=>{});
+              throw error;
+            }
+            assert.equal(await page.evaluate((id) => state.inlineEdit.id === id, id), false);
+            const rows = await contents(page);
+            assert.equal(rows.filter((row) => row.id === id).length, 1);
+            assert.equal(rows.find((row) => row.id === id).label, text);
+          }
+
+
+          async function we01Door(page, action, selector, nextSelector) {
+            await page.locator("#treeRoot").getByRole("button",{name:action,exact:true}).click();
+            const choice=page.locator(selector+":visible");
+            const next=page.locator(".vaultDialogOverlay:has(#syncSetupTitle)").locator(nextSelector+":visible");
+            await choice.or(next).first().waitFor({state:"visible"});
+            if (await choice.isVisible()) await choice.click();
+            await next.waitFor({state:"visible"});
+          }
+          const WE01_SETUP_REASONS = new Set(["ownerless-account-ready","ownerless-activated","ownerless-attempt-exists","ownerless-first-create-unavailable","ownerless-foundation-unavailable","ownerless-target-stale","ownerless-local-staging-failed","ownerless-first-use-failed","ownerless-account-ready-failed","ownerless-account-binding-attention","ownerless-activation-state-invalid","first-create-authentication-failed","ownerless-content-committed","ownerless-device-envelope-committed","ownerless-prf-envelope-committed","ownerless-prf-envelope-skipped","ownerless-recovery-initialised","ownerless-recovery-copy-pending","ownerless-ready-for-adoption"]);
+          const WE01_SETUP_STAGES = new Set(["account-ready","content-committed","device-envelope-committed","prf-envelope-committed","prf-envelope-skipped","recovery-initialised","recovery-copy-pending","ready-for-adoption","adopted"]);
+          const WE01_SETUP_RESULTS = new Set(["idle","pending","ok","denied","blocked"]);
+          const WE01_SETUP_MODES = new Set(["ownerless-create","ownerless-continue","ownerless-attention"]);
+          const WE01_FIXTURE_STATES = new Set(["idle","pending","credential","prf","NotAllowedError","SecurityError","InvalidStateError","AbortError"]);
+          function setupLabel(set,value){return set.has(value)?value:"other";}
+          async function observeSetup(page){
+            const raw=await page.evaluate(()=>{
+              const overlay=document.querySelector(".vaultDialogOverlay:has(#syncSetupTitle)");
+              const primary=overlay?.querySelector(".vaultDialogPrimary");
+              return {mode:primary?.dataset.mode,result:overlay?.dataset.we01SetupResult,
+                reason:overlay?.dataset.we01SetupReason,stage:overlay?.dataset.we01SetupStage,
+                fixture:window.__we01SetupFixtureState?.(),dialog:!!overlay&&!overlay.hidden,
+                busy:!!primary?.disabled,focused:document.hasFocus()};
+            });
+            const v={mode:setupLabel(WE01_SETUP_MODES,raw.mode),result:setupLabel(WE01_SETUP_RESULTS,raw.result),
+              reason:setupLabel(WE01_SETUP_REASONS,raw.reason),stage:setupLabel(WE01_SETUP_STAGES,raw.stage),
+              fixture:setupLabel(WE01_FIXTURE_STATES,raw.fixture),dialog:raw.dialog===true,busy:raw.busy===true,focused:raw.focused===true};
+            console.log("WE01_SETUP mode="+v.mode+" result="+v.result+" reason="+v.reason+" stage="+v.stage
+              +" fixture="+v.fixture+" dialog="+v.dialog+" busy="+v.busy+" focused="+v.focused);
+            return v;
+          }
+          async function verifyPrimaryLanding(client){
+            const page=client.page;
+            const surface=page.getByRole("dialog",{name:"Paper writing surface",exact:true});
+            const field=surface.getByRole("textbox",{name:"Paper",exact:true});
+            await surface.waitFor({state:"visible"});
+            await page.waitForFunction(()=>document.activeElement?.id==="paperText"&&document.hasFocus(),null,{timeout:30000});
+            assert.equal(await field.inputValue(),"");
+            assert.equal(await field.isEditable(),true);
+            assert.equal(await surface.evaluate(node=>node.matches(":modal")),true);
+            assert.equal(await surface.getByRole("button",{name:"Filter",exact:true}).isEnabled(),true);
+            assert.equal(await surface.getByRole("button",{name:"Close editor",exact:true}).isEnabled(),true);
+            assert.equal(await page.evaluate(()=>canShowPocketTree()&&canModifyPocket()),true);
+            assert.equal(await page.evaluate(()=>PocketSyncUi.isDialogOpen()),false);
+            const before=await contents(page),offset=client.responses.length,pages=client.context.pages().length;
+            await surface.getByRole("button",{name:"Close editor",exact:true}).click();
+            await surface.waitFor({state:"hidden"});
+            assert.deepEqual(await contents(page),before);
+            assert.equal(client.responses.slice(offset).filter(x=>x.route===ROUTES.compareAndSetShadowHead).length,0);
+            assert.equal(await page.evaluate(()=>hasPocketUnsavedChanges()),false);
+            assert.equal(client.context.pages().length,pages);
+            // Ordinary rendering must not reopen Paper after the explicit Tree choice.
+            if(before.length) await page.locator("#search").fill("");
+            assert.equal(await surface.count(),0);
+          }
+          async function we01VisibleCreate(client) {
+            const {page,responses}=client;
+            const start=responses.length;
+            await page.evaluate(async()=>{
+              const directory=await navigator.storage.getDirectory();
+              window.showSaveFilePicker=()=>directory.getFileHandle("we01-fictional-recovery.json",{create:true});
+              const original=navigator.credentials.create;
+              let prf=null,fixture="idle";
+              navigator.credentials.create=async function(options){
+                fixture="pending";
+                try {
+                  const credential=await original.call(this,options);
+                  fixture="credential";
+                  const output=credential?.getClientExtensionResults().prf?.results?.first;
+                  if(output){
+                    prf={id:credential.id,salt:Array.from(new Uint8Array(options.publicKey.extensions.prf.eval.first)),output:Array.from(new Uint8Array(output))};
+                    fixture="prf";
+                  }
+                  return credential;
+                } catch(error) {
+                  fixture=["NotAllowedError","SecurityError","InvalidStateError","AbortError"].includes(error?.name)?error.name:"other";
+                  throw error;
+                }
+              };
+              window.__we01SetupFixtureState=()=>fixture;
+              window.__we01TakePrf=()=>{navigator.credentials.create=original;delete window.__we01SetupFixtureState;delete window.__we01TakePrf;return prf;};
+            });
+            try{
+              await we01Door(page,"New","#cmdNewSyncedPocket",".vaultDialogCreateAccount");
+              const dialog=page.locator(".vaultDialogOverlay:has(#syncSetupTitle)");
+              await dialog.getByRole("button",{name:"Create blank fictional Pocket",exact:true}).click();
+              console.log("WE01_WRITING_ENTRY create-selected");
+              const next=dialog.getByRole("button",{name:"Continue setup",exact:true});
+              const paper=page.getByRole("button",{name:"Write a thought",exact:true});
+              const visited=new Set();
+              for(let step=0;step<10;step++){
+                // Observe the settled stage rather than an old visible button.
+                await page.waitForFunction(()=>{
+                  const overlay=document.querySelector(".vaultDialogOverlay:has(#syncSetupTitle)");
+                  return ["ok","denied","blocked"].includes(overlay?.dataset.we01SetupResult)
+                    && !overlay?.querySelector(".vaultDialogPrimary")?.disabled;
+                },null,{timeout:45000});
+                const observed=await observeSetup(page);
+                assert.equal(observed.result,"ok","Visible setup must succeed without automatic retry");
+                assert.ok(WE01_SETUP_STAGES.has(observed.stage)&&!visited.has(observed.stage),"Setup must advance");
+                visited.add(observed.stage);
+                if(observed.stage==="adopted") break;
+                assert.equal(observed.mode,"ownerless-continue");
+                await next.waitFor({state:"visible"});
+                await next.click();
+              }
+              const observePaper=async phase=>{
+                const v=await page.evaluate(()=>{
+                  const button=document.querySelector("#treeRoot .we01BlankPaper .emptyStateAction");
+                  return {gate:canShowPocketTree()===true,shell:document.body.classList.contains("pocketShellOpen"),
+                    preview:document.querySelector("#treeRoot").classList.contains("we01PaperPreview"),
+                    blank:state.nodes.length===0,mounted:!!button,
+                    visible:!!button&&button.getClientRects().length>0&&getComputedStyle(button).visibility==="visible",
+                    focused:!!button&&document.activeElement===button,dialog:window.PocketSyncUi?.isDialogOpen?.()===true};
+                });
+                console.log("WE01_PAPER phase="+phase+" gate="+v.gate+" shell="+v.shell+" preview="+v.preview
+                  +" blank="+v.blank+" mounted="+v.mounted+" visible="+v.visible+" focused="+v.focused+" dialog="+v.dialog);
+                return v;
+              };
+              await observePaper("adopted");
+              try {
+                await page.locator(".vaultDialogOverlay:has(#syncSetupTitle)").waitFor({state:"hidden"});
+                await verifyPrimaryLanding(client);
+                await paper.waitFor({state:"visible"});
+                // The old empty-Tree entry remains focused after choosing Tree.
+                const ready=await observePaper("ready");
+                assert.deepEqual(ready,{gate:true,shell:true,preview:true,blank:true,mounted:true,visible:true,focused:true,dialog:false});
+              } catch(error) {
+                await observePaper("failure").catch(()=>{});
+                throw error;
+              }
+              console.log("WE01_WRITING_ENTRY blank-ready");
+              return await page.evaluate(()=>window.__we01TakePrf());
+            }finally{
+              await observeSetup(page).catch(()=>{});
+              // Bounded status only; no URLs, response bodies or identifiers.
+              const labels=new Map([[ROUTES.beginRegistration,"registration-begin"],[ROUTES.finishRegistration,"registration-finish"],
+                [ROUTES.readSyncedPocket,"account-binding"],[ROUTES.conditionalUpload,"content-upload"],
+                [ROUTES.addEnvelope,"envelope-add"],[ROUTES.initialiseRecovery,"recovery-init"]]);
+              for(const entry of responses.slice(start).filter(x=>labels.has(x.route)).slice(0,18)){
+                const code=entry.response.status();
+                if(Number.isInteger(code)&&code>=100&&code<=599)console.log("WE01_SETUP_HTTP route="+labels.get(entry.route)+" status="+code);
+              }
+              await page.evaluate(()=>window.__we01TakePrf?.()).catch(()=>{});
+            }
+          }
+          async function we01VisibleOpen(reader,writer,prf){
+            const {credentials}=await writer.cdp.send("WebAuthn.getCredentials",{authenticatorId:writer.authenticatorId});
+            assert.equal(credentials.length,1);
+            assert.equal(credentials[0].rpId,new URL(reader.page.url()).hostname);
+            await reader.cdp.send("WebAuthn.addCredential",{authenticatorId:reader.authenticatorId,credential:credentials[0]});
+            await writer.context.close();
+            assert.equal(writer.page.isClosed(),true);
+            await reader.page.evaluate(({id,salt,output})=>{
+              const native=navigator.credentials.get;
+              navigator.credentials.get=async function(options){
+                const credential=await native.call(this,options);
+                const input=options.publicKey.extensions?.prf?.eval?.first;
+                if(!input||credential?.getClientExtensionResults().prf?.results?.first)return credential;
+                const requested=Array.from(new Uint8Array(input));
+                if(credential?.id!==id||requested.length!==salt.length||!requested.every((v,i)=>v===salt[i]))
+                  throw new Error("Disposable PRF transfer scope mismatch");
+                Object.defineProperty(credential,"getClientExtensionResults",{value:()=>({prf:{results:{first:Uint8Array.from(output).buffer}}})});
+                return credential;
+              };
+              window.__we01RestoreGet=()=>{navigator.credentials.get=native;output.fill(0);delete window.__we01RestoreGet;};
+            },prf);
+            try{
+              await we01Door(reader.page,"Open","#cmdOpenSyncedPocket",".vaultDialogPrimary");
+              // Open may pass through the existing asynchronous recovery discovery.
+              // Wait for the actual Sync dialog action, not any hidden vault button.
+              await reader.page.locator(".vaultDialogOverlay:has(#syncSetupTitle)")
+                .getByRole("button",{name:"Open synced Pocket",exact:true}).click();
+              await reader.page.locator(".vaultDialogOverlay:has(#syncSetupTitle)").waitFor({state:"hidden"});
+              await verifyPrimaryLanding(reader);
+              await reader.page.locator(".we01PaperPreview .row[data-node-id]").first().waitFor({state:"visible"});
+            }finally{
+              await reader.page.evaluate(()=>window.__we01RestoreGet?.()).catch(()=>{});
+            }
+          }
+
+          async function we01Filter(page,query,id){
+            const search=page.locator("#search");
+            await search.fill(query);
+            // A child can also match its authorised parent's path. Verify the exact
+            // visible row; do not require an unrelated selection change.
+            const row=page.locator(".we01PaperPreview .row[data-node-id="+JSON.stringify(id)+"]");
+            await row.waitFor({state:"visible"});
+            assert.equal(await row.getAttribute("data-node-id"),id);
+            assert.equal(await row.getByRole("button",{name:"Edit thought",exact:true}).count(),1);
+          }
+
+
+          const expected = "4081d392348efebdcb147c020c9929d9314d1389";
+          let phase="preflight",browser,prf,finished=false;
+          function mark(name){phase=name;console.log("WE01_SMOKE "+name+"=PASS");}
+          async function save(client){
+            const start=client.responses.length;
+            assert.equal(await client.page.evaluate(()=>hasPocketUnsavedChanges()),true);
+            await client.page.locator("#btnExportTree").click();
+            await client.page.waitForFunction(()=>!hasPocketUnsavedChanges(),null,{timeout:45000});
+            await assertAcceptedReceipt(client,start);
+          }
+          async function assertAcceptedReceipt(client,start){
+            const calls=client.responses.slice(start);
+            const settlements=calls.filter(x=>x.route===ROUTES.compareAndSetShadowHead&&x.response.request().postDataJSON().workingEdition==="settle");
+            assert.equal(settlements.length,1);assert.equal(settlements[0].response.status(),200);
+            const receipts=calls.filter(x=>x.route===ROUTES.readShadowHead&&x.response.request().postDataJSON().workingEdition==="receipt");
+            assert.equal(receipts.length,1);assert.equal(receipts[0].response.status(),200);
+            assert.equal((await receipts[0].response.json()).status,"committed");
+            assert.equal(calls.filter(x=>x.route===ROUTES.conditionalUpload).length,0);
+          }
+          const initialPaperText="Call electrician.\nA new Paper paragraph.";
+          async function paperText(page,id){
+            return page.evaluate(id=>PocketNodeContent.readNode(state.nodes.find(n=>n.id===id)).text,id);
+          }
+          async function capturePaper(client){
+            const page=client.page;
+            const entry=page.getByRole("button",{name:"Write on Paper",exact:true});
+            const surface=page.getByRole("dialog",{name:"Paper writing surface",exact:true});
+            const field=surface.getByRole("textbox",{name:"Paper",exact:true});
+            const start=client.responses.length;
+            await entry.click();
+            await field.waitFor({state:"visible"});
+            await page.waitForFunction(()=>document.activeElement?.id==="paperText");
+            assert.equal(await field.inputValue(),"");
+            assert.equal(await field.isEditable(),true);
+            assert.equal(await surface.evaluate(node=>node.matches(":modal")),true);
+            assert.deepEqual(await contents(page),[]);
+            await page.keyboard.type("Discard this fictional draft.");
+            assert.deepEqual(await contents(page),[]);
+            await surface.getByRole("button",{name:"Close editor",exact:true}).click();
+            await surface.getByRole("dialog",{name:"Unsaved changes"}).waitFor({state:"visible"});
+            await surface.getByRole("button",{name:"Exit without saving",exact:true}).click();
+            await surface.waitFor({state:"hidden"});
+            assert.deepEqual(await contents(page),[]);
+            assert.equal(await page.evaluate(()=>hasPocketUnsavedChanges()),false);
+            assert.equal(client.responses.slice(start).filter(x=>x.route===ROUTES.compareAndSetShadowHead).length,0);
+            await entry.click();
+            await field.waitFor({state:"visible"});
+            await page.waitForFunction(()=>document.activeElement?.id==="paperText");
+            await page.keyboard.type("Call electrician.");
+            await field.press("Enter");
+            await field.pressSequentially("A new Paper paragraph.");
+            assert.equal(await field.inputValue(),initialPaperText);
+            assert.deepEqual(await contents(page),[]);
+            const beforeSave=client.responses.length;
+            await surface.getByRole("button",{name:"save",exact:true}).click();
+            await surface.locator("#paperSaveState.saved").waitFor({state:"visible",timeout:45000});
+            assert.equal(await surface.locator("#paperSaveState").textContent(),"saved");
+            assert.equal(await page.evaluate(()=>hasPocketUnsavedChanges()),false);
+            await assertAcceptedReceipt(client,beforeSave);
+            const rows=await contents(page);
+            assert.equal(rows.length,1);
+            const root=rows[0].id;
+            assert.ok(root);
+            assert.equal(rows[0].label,"Call electrician.");
+            assert.equal(rows[0].parentId,"root");
+            assert.equal(await paperText(page,root),initialPaperText);
+            await surface.getByRole("button",{name:"Close editor",exact:true}).click();
+            await surface.waitFor({state:"hidden"});
+            await page.locator('.row[data-node-id='+JSON.stringify(root)+']').getByRole("button",{name:"Open Paper",exact:true}).waitFor({state:"visible"});
+            return root;
+          }
+          async function fresh(browser,origin,hosted){
+            const c=await openBrowser(browser,origin,false,true,hosted);
+            assert.deepEqual((await c.context.cookies(origin)).map(x=>x.name),["__Host-pocket-alpha-access"]);
+            assert.deepEqual(await contents(c.page),[]);
+            return c;
+          }
+          async function main(){
+            assert.equal(process.version,"v24.14.1");
+            assert.equal(require("playwright-core/package.json").version,"1.55.0");
+            assert.equal(execFileSync("git",["rev-parse","HEAD"],{cwd:__dirname,encoding:"utf8"}).trim(),expected);
+            const origin=process.env.WE01_HOSTED_ORIGIN;
+            assert.match(origin,/^https:\/\/pocket-we01-fictional(?:-[a-z0-9]+)?\.onrender\.com$/);
+            assert.equal(process.env.WE01_HOSTED_SHA,expected);
+            const deadline=Date.parse(process.env.WE01_HOSTED_EXPIRES_AT);
+            assert.ok(Number.isFinite(deadline)&&deadline-Date.now()>330000&&deadline-Date.now()<=5400000);
+            assert.ok(process.env.CHROME_BIN&&fs.statSync(process.env.CHROME_BIN).isFile());
+            assert.equal(Object.keys(process.env).some(k=>/^(POCKET_|RENDER_API_KEY$|DATABASE_URL$|WE01_HOSTED_READONLY_DB$|PGPASSWORD$)/.test(k)),false);
+            const accessSecret=fs.readFileSync(0,"utf8").trim();
+            assert.match(accessSecret,/^[A-Za-z0-9_-]{43,}$/);
+            const hosted={origin,commit:expected,accessSecret};
+            browser=await chromium.launch({executablePath:process.env.CHROME_BIN,headless:true,chromiumSandbox:true});
+            const a=await fresh(browser,origin,hosted);
+            await a.page.setViewportSize({width:390,height:844});
+            mark("gated_tls_headers_anonymous_cross_origin_denial");
+            phase="create_blank";prf=await we01VisibleCreate(a);
+            assert.equal(prf?.output.length,32);assert.deepEqual(await contents(a.page),[]);
+            mark("create_blank");
+            phase="capture";const input=a.page.locator("input.labelEdit:visible");
+            const root=await capturePaper(a);
+            mark("paper_capture_client_and_http_receipt");
+            await a.page.locator('.row[data-node-id='+JSON.stringify(root)+']').getByRole("button",{name:"Add child",exact:true}).click();
+            await input.waitFor({state:"visible"});const child=await input.getAttribute("data-edit-id");assert.ok(child&&child!==root);
+            await typeAndCommit(a.page,child,"Ask about downstairs lighting.");
+            const first=await contents(a.page);assert.equal(first.length,2);
+            assert.equal(first.find(x=>x.id===child).parentId,root);
+            await we01Filter(a.page,"light down about ask",child);await we01Filter(a.page,"elec cal",root);
+            await a.page.locator("#search").fill("");mark("capture_child_filter");
+            phase="save1";await save(a);mark("save1_client_and_http_receipt");
+            phase="fresh_open1";const b=await fresh(browser,origin,hosted);await b.page.setViewportSize({width:390,height:844});
+            const status=await b.page.evaluate(async ({root,route})=>(await fetch(root+route,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({apiVersion:1,operationId:crypto.randomUUID(),accountIntent:"create-new-account",deviceId:crypto.randomUUID()})})).status,{root:SERVICE_ROOT,route:ROUTES.beginRegistration});
+            assert.equal(status,409);mark("second_enrollment_denied");
+            phase="fresh_open1";await we01VisibleOpen(b,a,prf);assert.deepEqual(await contents(b.page),first);
+            assert.equal(await paperText(b.page,root),initialPaperText);
+            await we01Filter(b.page,"elec cal",root);await b.page.locator("#search").fill("");mark("fresh_open1_same_visible_rows");
+            phase="edit_save2";await b.page.locator('.row[data-node-id='+JSON.stringify(root)+']').getByRole("button",{name:"Edit thought",exact:true}).click();
+            await typeAndCommit(b.page,root,"Email electrician.");const second=await contents(b.page);
+            assert.deepEqual(second,first.map(x=>x.id===root?{...x,label:"Email electrician."}:x));
+            assert.equal(await paperText(b.page,root),initialPaperText);
+            await save(b);await we01Filter(b.page,"elec ema",root);await b.page.locator("#search").fill("");mark("edit_save2_client_and_http_receipt");
+            phase="fresh_open2";const c=await fresh(browser,origin,hosted);await we01VisibleOpen(c,b,prf);
+            assert.deepEqual(await contents(c.page),second);assert.equal(await paperText(c.page,root),initialPaperText);
+            await we01Filter(c.page,"elec ema",root);await we01Filter(c.page,"cal",root);mark("fresh_open2_same_edited_rows");
+          }
+          const timer=setTimeout(()=>{console.log("WE01_SMOKE STOP_TIMEOUT");process.exit(1)},320000);
+          (async()=>{try{await main();phase="browser_cleanup";await browser.close();browser=null;finished=true;}
+          catch{console.log("WE01_SMOKE STOP phase="+phase);process.exitCode=1;}
+          finally{prf?.output.fill(0);try{await browser?.close()}catch{process.exitCode=1;finished=false}clearTimeout(timer);
+          if(finished)console.log("WE01_SMOKE RESULT=FUNCTIONAL_PASS_ONLY");}})();
+
+          WE01_SMOKE_FIXTURE_END
+          printf '%s  %s\n' '8cfa99486231038ef49224eca49f2c4fc8ff133a1863062f222e05310a628035' "$tmp/hosted-smoke.js" | sha256sum -c --status
+          node --check "$tmp/hosted-smoke.js"
+          printf '%s' 'require("node:http").createServer((q,s)=>{s.setHeader("Cache-Control","no-store");s.statusCode=q.method==="GET"&&q.url==="/healthz"?204:404;s.end()}).listen(Number(process.env.PORT),"0.0.0.0")' >"$tmp/health.js"
+          printf '%s' 'try{const c=require("./sync-service/pocket-sync-server-config.js").createProductionServerConfig({environment:process.env});if(!c.hostedFictional)process.exit(1)}catch{process.exit(1)}' >"$tmp/config.js"
+          # Parse only the inner command bodies using shlex; never evaluate them here.
+          python3 - "$tmp" <<'PY'
+          import pathlib, shlex, subprocess, sys
+          p = pathlib.Path(sys.argv[1])
+          for name in ("build", "predeploy", "start"):
+              parts = shlex.split((p / (name + ".command")).read_text())
+              assert len(parts) == 3 and parts[:2] == ["bash", "-c"]
+              subprocess.run(["/bin/bash", "-n", "-c", parts[2]], check=True)
+          PY
+          printf 'WE01_HOSTED_COMMAND_SMOKE_PINS_AND_SYNTAX=PASS\n'
+          # Strict stub dispatch: only exact allowlisted operations; no real npm, git,
+          # server, build, migration, network, or observer execution in this harness.
+          cat >"$tmp/bin/git" <<'SH'
+          #!/bin/bash
+          set -euo pipefail
+          case "$*" in
+            'rev-parse HEAD')
+              [[ "${MOCK_GIT_HEAD_FAIL:-0}" == 0 ]] || exit 17
+              printf '%s\n' "${MOCK_HEAD:-$WE01_EXPECTED_SHA}";;
+            'status --porcelain --untracked-files=normal')
+              [[ "${MOCK_GIT_STATUS_FAIL:-0}" == 0 ]] || exit 18
+              printf '%s' "${MOCK_DIRTY:-}";;
+            *) printf 'UNEXPECTED_GIT\n' >>"$MOCK_TRACE"; exit 90;;
+          esac
+          SH
+          cat >"$tmp/bin/node" <<'SH'
+          #!/bin/bash
+          set -euo pipefail
+          if [[ $# == 1 && $1 == --version ]]; then
+            [[ "${MOCK_NODE_FAIL:-0}" == 0 ]] || exit 19
+            printf '%s\n' "${MOCK_VERSION:-v24.14.1}"
+          elif [[ $# == 2 && $1 == -e && $2 == "$(cat "$MOCK_TMP/health.js")" ]]; then
+            printf 'health-stub\n' >>"$MOCK_TRACE"
+          elif [[ $# == 2 && $1 == -e && $2 == "$(cat "$MOCK_TMP/config.js")" ]]; then
+            # Execute only the actual pure configuration constructor, never the runtime.
+            printf 'config-check\n' >>"$MOCK_TRACE"
+            exec "$MOCK_REAL_NODE" -e "$2"
+          else
+            printf 'UNEXPECTED_NODE\n' >>"$MOCK_TRACE"; exit 91
+          fi
+          SH
+          cat >"$tmp/bin/npm" <<'SH'
+          #!/bin/bash
+          set -euo pipefail
+          case "$*" in
+            ci) label=install-stub;;
+            'run check') label=static-stub;;
+            'run sync:production:manifest') label=manifest-stub;;
+            'run sync:db:migrate') label=migrate-stub;;
+            'run sync:production') label=start-stub;;
+            *) printf 'UNEXPECTED_NPM\n' >>"$MOCK_TRACE"; exit 92;;
+          esac
+          printf '%s\n' "$label" >>"$MOCK_TRACE"
+          SH
+          cat >"$tmp/bin/date" <<'SH'
+          #!/bin/bash
+          set -euo pipefail
+          if [[ $# == 2 && $1 == -u && $2 == +%s ]]; then
+            exec /bin/date "$@"
+          elif [[ $# == 4 && $1 == -u && $2 == -d && $4 == +%s ]]; then
+            exec /bin/date "$@"
+          fi
+          printf 'UNEXPECTED_DATE\n' >>"$MOCK_TRACE"; exit 93
+          SH
+          chmod 700 "$tmp/bin/"*
+          cat >"$tmp/case.sh" <<'SH'
+          #!/bin/bash
+          set -euo pipefail
+          set +x
+          mode=$1
+          command=$2
+          shift 2
+          if [[ "$mode" == active ]]; then
+            export WE01_APP_STAGE=active
+            export WE01_EXPECTED_APP_SERVICE_ID=srv-fictional123
+            export WE01_EXPECTED_APP_ORIGIN=https://pocket-we01-fictional-test.onrender.com
+            export POCKET_SYNC_TRUSTED_ORIGIN="$WE01_EXPECTED_APP_ORIGIN"
+            export POCKET_SYNC_RP_ID=pocket-we01-fictional-test.onrender.com
+            export POCKET_SYNC_RP_NAME='Pocket fictional'
+            export POCKET_SYNC_SERVICE_ROOT=/pocket-sync/v1
+            export POCKET_SYNC_DATABASE_URL='postgresql://pocket_we01_hosted_user:fictional-only@dpg-fictional123-a/pocket_we01_hosted_assigned'
+            export POCKET_ALPHA_ACCESS_SECRET=fictional-only-00000000000000000000000000000000
+            export POCKET_WE01_HOSTED_FICTIONAL=1
+            export POCKET_WE01_HOSTED_POLICY_ID=we01-hosted-00000000-0000-4000-8000-000000000001
+            export POCKET_WE01_HOSTED_OWNER_ACCOUNT_ID=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+            export POCKET_WE01_HOSTED_DB_HOST=dpg-fictional123-a
+            export POCKET_WE01_HOSTED_DB_NAME=pocket_we01_hosted_assigned
+            export POCKET_WE01_HOSTED_EXPIRES_AT="$(/bin/date -u -d '+30 minutes' +%Y-%m-%dT%H:%M:%S.000Z)"
+          fi
+          for item in "$@"; do
+            if [[ "$item" == *=* ]]; then export "$item"; else unset "$item"; fi
+          done
+          root=pocket-research/2026-11-29/WORKING-EDITION
+          case "$command" in
+            guard-build) exec /bin/bash "$root/hosted-prep/guard.sh" build;;
+            guard-artifact) exec /bin/bash "$root/hosted-prep/guard.sh" artifact;;
+            guard-bad-stage) exec /bin/bash "$root/hosted-prep/guard.sh" unexpected;;
+            direct-predeploy) exec /bin/bash "$root/hosted-prep/app-stage.sh" predeploy;;
+            direct-start) exec /bin/bash "$root/hosted-prep/app-stage.sh" start;;
+            build|predeploy|start) exec /bin/bash "$MOCK_TMP/$command.command";;
+            *) exit 99;;
+          esac
+          SH
+          run_case() {
+            local name="$1" expected="$2" expected_trace="$3" mode="$4" command="$5" status=0
+            shift 5
+            : >"$tmp/trace"
+            env -i PATH="$tmp/bin:/usr/bin:/bin" HOME="$tmp" LC_ALL=C \
+              MOCK_TMP="$tmp" MOCK_TRACE="$tmp/trace" MOCK_REAL_NODE="$real_node" \
+              WE01_EXPECTED_SHA=4081d392348efebdcb147c020c9929d9314d1389 \
+              RENDER_GIT_COMMIT=4081d392348efebdcb147c020c9929d9314d1389 \
+              WE01_APP_STAGE=inert NODE_ENV=production NODE_VERSION=24.14.1 PORT=10000 \
+              RENDER_SERVICE_TYPE=web RENDER_GIT_BRANCH=candidate/we01-hosted-paper16-20261202 \
+              RENDER_SERVICE_ID=srv-fictional123 RENDER_EXTERNAL_HOSTNAME=pocket-we01-fictional-test.onrender.com \
+              RENDER_EXTERNAL_URL=https://pocket-we01-fictional-test.onrender.com \
+              timeout --signal=TERM --kill-after=2s 15s /bin/bash "$tmp/case.sh" "$mode" "$command" "$@" \
+              >"$tmp/case.log" 2>&1 || status=$?
+            if [[ "$expected" == pass ]]; then
+              test "$status" = 0
+            else
+              test "$status" != 0
+              test "$status" != 124 && test "$status" != 137
+            fi
+            test "$(cat "$tmp/trace")" = "$expected_trace"
+            printf 'WE01_HOSTED_MOCK_CASE=%s PASS\n' "$name"
+          }
+          run_case guard-build pass '' inert guard-build
+          run_case guard-artifact pass '' inert guard-artifact
+          run_case guard-bad-stage refuse '' inert guard-bad-stage
+          run_case build-pass pass $'install-stub\nstatic-stub\nmanifest-stub' inert build
+          for command in build guard-build; do
+            run_case "$command-provider-mismatch" refuse '' inert "$command" RENDER_GIT_COMMIT=0000000000000000000000000000000000000000
+            run_case "$command-head-mismatch" refuse '' inert "$command" MOCK_HEAD=0000000000000000000000000000000000000000
+            run_case "$command-head-error" refuse '' inert "$command" MOCK_GIT_HEAD_FAIL=1
+            run_case "$command-status-error" refuse '' inert "$command" MOCK_GIT_STATUS_FAIL=1
+            run_case "$command-dirty" refuse '' inert "$command" MOCK_DIRTY='?? fictional'
+            run_case "$command-missing-sha" refuse '' inert "$command" WE01_EXPECTED_SHA
+            run_case "$command-node-error" refuse '' inert "$command" MOCK_NODE_FAIL=1
+            run_case "$command-node-version" refuse '' inert "$command" MOCK_VERSION=v22.0.0
+          done
+          run_case artifact-provider-mismatch refuse '' inert guard-artifact RENDER_GIT_COMMIT=bad
+          run_case inert-predeploy pass '' inert predeploy
+          run_case inert-start pass health-stub inert start
+          for command in predeploy start; do
+            for key in POCKET_WE01_HOSTED_DB_NAME RENDER_API_KEY DATABASE_URL PGHOST PGUSER PGPASSWORD PGDATABASE PGSERVICE PGPASSFILE; do
+              run_case "inert-$command-forbid-$key" refuse '' inert "$command" "$key=fictional"
+            done
+            run_case "inert-$command-bad-stage" refuse '' inert "$command" WE01_APP_STAGE=unexpected
+            run_case "direct-active-$command" refuse '' active "direct-$command"
+            if [[ "$command" == predeploy ]]; then trace=$'config-check\nmigrate-stub'; else trace=$'config-check\nstart-stub'; fi
+            run_case "active-$command" pass "$trace" active "$command"
+            for key in WE01_EXPECTED_APP_SERVICE_ID RENDER_SERVICE_ID WE01_EXPECTED_APP_ORIGIN POCKET_SYNC_TRUSTED_ORIGIN POCKET_SYNC_RP_ID POCKET_WE01_HOSTED_EXPIRES_AT; do
+              run_case "active-$command-missing-$key" refuse '' active "$command" "$key"
+            done
+            run_case "active-$command-wrong-id" refuse '' active "$command" RENDER_SERVICE_ID=srv-other
+            run_case "active-$command-protected-id" refuse '' active "$command" RENDER_SERVICE_ID=srv-da4nbjjtqb8s738cljkg WE01_EXPECTED_APP_SERVICE_ID=srv-da4nbjjtqb8s738cljkg
+            run_case "active-$command-wrong-branch" refuse '' active "$command" RENDER_GIT_BRANCH=main
+            run_case "active-$command-wrong-type" refuse '' active "$command" RENDER_SERVICE_TYPE=worker
+            run_case "active-$command-wrong-origin" refuse '' active "$command" WE01_EXPECTED_APP_ORIGIN=https://other.invalid
+            run_case "active-$command-wrong-rp" refuse '' active "$command" POCKET_SYNC_RP_ID=other.invalid
+            run_case "active-$command-expired" refuse '' active "$command" POCKET_WE01_HOSTED_EXPIRES_AT=2000-01-01T00:00:00.000Z
+            run_case "active-$command-excess-expiry" refuse '' active "$command" "POCKET_WE01_HOSTED_EXPIRES_AT=$(/bin/date -u -d '+100 minutes' +%Y-%m-%dT%H:%M:%S.000Z)"
+            for key in POCKET_WE01_HOSTED_DB_NAME POCKET_WE01_HOSTED_DB_HOST POCKET_WE01_HOSTED_FICTIONAL; do
+              run_case "active-$command-missing-$key" refuse config-check active "$command" "$key"
+            done
+            run_case "active-$command-name-mismatch" refuse config-check active "$command" POCKET_WE01_HOSTED_DB_NAME=pocket_we01_hosted
+            run_case "active-$command-unsafe-name" refuse config-check active "$command" POCKET_WE01_HOSTED_DB_NAME=bad/name
+            run_case "active-$command-host-mismatch" refuse config-check active "$command" POCKET_WE01_HOSTED_DB_HOST=dpg-other-a
+            run_case "active-$command-protected-host" refuse config-check active "$command" POCKET_WE01_HOSTED_DB_HOST=dpg-da4nb8jtqb8s738ckppg-a POCKET_SYNC_DATABASE_URL=postgresql://pocket_we01_hosted_user:fictional-only@dpg-da4nb8jtqb8s738ckppg-a/pocket_we01_hosted_assigned
+            run_case "active-$command-wrong-user" refuse config-check active "$command" POCKET_SYNC_DATABASE_URL=postgresql://other:fictional-only@dpg-fictional123-a/pocket_we01_hosted_assigned
+            run_case "active-$command-mode" refuse config-check active "$command" POCKET_WE01_HOSTED_FICTIONAL=0
+            run_case "active-$command-project-docs" refuse config-check active "$command" POCKET_PROJECT_DOCS_TEST=fictional
+          done
+          # Check fictional observer-bootstrap file refusal in a scratch source mirror.
+          scratch="$tmp/scratch"
+          mkdir -p "$scratch/$root/hosted-prep"
+          cp "$root/hosted-prep/guard.sh" "$root/hosted-prep/app-stage.sh" "$scratch/$root/hosted-prep/"
+          printf '%s\n' '{}' >"$scratch/we01-observer-bootstrap.json"
+          (
+            cd "$scratch"
+            run_case inert-observer-file-predeploy refuse '' inert direct-predeploy
+            run_case inert-observer-file-start refuse '' inert direct-start
+          )
+          printf 'WE01_HOSTED_MOCK_DISPATCH=PASS\n'
 
       - name: Migrate only fresh disposable PostgreSQL and verify empty native tables
         shell: bash
