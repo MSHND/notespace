@@ -4,12 +4,13 @@ const {createProjectDocumentsApplication}=require("../../../../sync-service/pock
 const {createProjectDocumentsJwtTokenVerifier,hasScope}=require("../../../../sync-service/pocket-project-documents-auth.js");
 const {createProjectDocumentsPostgresStore}=require("../../../../sync-service/pocket-project-documents-postgres-store.js");
 const {createTaskSurface}=require("../surface.js");
+const {createDedicatedConnection}=require("./dedicated-task-connection.js");
 const {makeService}=require("../core.js");
 const {createProductionPolicy}=require("./policy.js");
 const {createOwnerConfirmation}=require("./owner-confirmation.js");
 const {createEvidenceProducer}=require("./evidence.js");
 const {boundedPool,transactionContext,checkRole,S,must}=require("./database.js");
-async function createTaskRuntime({config,connections,logins,ownerBrowser}){
+async function createTaskRuntime({config,connections,logins,ownerBrowser,dedicatedBinding}){
  must(connections&&logins&&new Set([logins.runtime,logins.owner,logins.observer]).size===3,"SEPARATE_LOGINS");
  const runtime=boundedPool(connections.runtime),owner=boundedPool(connections.owner),observer=boundedPool(connections.observer);
  async function close(){await Promise.allSettled([runtime.end(),owner.end(),observer.end()]);}
@@ -31,11 +32,12 @@ async function createTaskRuntime({config,connections,logins,ownerBrowser}){
    return {...actor,expiresAt:v.expiresAt*1000};
   }
   const tokenVerifier={async verifyAccessToken(token){const a=await verifier.verifyAccessToken(token);await resolve(a);return a;}};
-  const authenticate=a=>ownerAuth.has(a)?ownerAuth.get(a):resolve(a);
+  // Historical combined application is retained for the existing fictional witness.
+  // The live operator must pass the reviewed dedicated binding.
+  const dedicated=dedicatedBinding?createDedicatedConnection({config:cfg,legacyConfig:dedicatedBinding.legacyConfig,registrations:dedicatedBinding.registrations,policy}):null;
+  const authenticate=a=>ownerAuth.has(a)?ownerAuth.get(a):dedicated?dedicated.authenticate(a):resolve(a);
   const service=makeService({pool:tx.pool,authenticate,policy});
-  const taskSurface=createTaskSurface({service,config:cfg,authenticate});
-  const store=createProjectDocumentsPostgresStore({pool:runtime});
-  const app=createProjectDocumentsApplication({config:cfg,store,tokenVerifier,taskSurface});
+  const app=dedicated?dedicated.application(service,authenticate):createProjectDocumentsApplication({config:cfg,store:createProjectDocumentsPostgresStore({pool:runtime}),tokenVerifier,taskSurface:createTaskSurface({service,config:cfg,authenticate})});
   const runOwner=(p,action)=>tx.run(async()=>{
    const a=Object.freeze({});ownerAuth.set(a,{principal:p.owner,role:"owner",expiresAt:p.expiresAt});
    try{return await service.mutate(a,{task:p.task,operation:p.operation,action,revision:p.revision,...(action==="approve"?{scopeHash:p.scopeHash,consent:p.consent}:{})});}

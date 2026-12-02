@@ -12,7 +12,7 @@ function runtimeError() {
   return error;
 }
 
-function createProjectDocumentsRuntime(input) {
+function createProjectDocumentsRuntime(input, options = null) {
   if (!input || typeof input !== "object" || Array.isArray(input)
       || Object.keys(input).length !== 2
       || !input.config || typeof input.config !== "object"
@@ -22,10 +22,14 @@ function createProjectDocumentsRuntime(input) {
     throw runtimeError();
   }
 
+  // Explicit server-composition-only verifier seam; no environment-controlled override.
+  if (options !== null && (!options || typeof options !== "object" || Array.isArray(options)
+      || Object.keys(options).length !== 1 || !Object.hasOwn(options, "tokenVerifier")
+      || typeof options.tokenVerifier?.verifyAccessToken !== "function")) throw runtimeError();
   const pool = new Pool({ connectionString: input.postgres.connectionString });
   if (!pool || typeof pool.query !== "function" || typeof pool.end !== "function") throw runtimeError();
   const store = createProjectDocumentsPostgresStore({ pool });
-  const tokenVerifier = createProjectDocumentsJwtTokenVerifier(input.config);
+  const tokenVerifier = options === null ? createProjectDocumentsJwtTokenVerifier(input.config) : options.tokenVerifier;
   const application = createProjectDocumentsApplication({
     config: input.config,
     store,

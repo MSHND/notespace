@@ -3,6 +3,9 @@
 // Normal production CLI unchanged. Diagnostics never expose a network/MCP route.
 const path=require("node:path");
 const {createProductionServerConfig}=require("../../../../sync-service/pocket-sync-server-config.js");
+const {createProjectDocumentsConfig}=require("../../../../sync-service/pocket-project-documents-config.js");
+const {createProjectDocumentsRuntime}=require("../../../../sync-service/pocket-project-documents-runtime.js");
+const {createStrictLegacyVerifier}=require("./dedicated-task-connection.js");
 const {createSyncServerApplication}=require("../../../../sync-service/pocket-sync-server-runtime.js");
 const {createProductionServer,createProductionProjectDocuments}=require("../../../../sync-service/pocket-sync-production-server.js");
 const {createPrivateAlphaGate}=require("../../../../sync-service/pocket-sync-private-alpha-gate.js");
@@ -41,7 +44,10 @@ async function prepareActivationOperator({mode="LEGACY",environment,taskConfig,c
  try{
   if(mode==="TASK"){
    must(!enrollment&&activationManifest?.mode==="TASK","ACTIVATION_REQUIRED");
-   return await prepareTaskServer({productionInput,taskConfig,connections,logins,ownerBinding,activationManifest,resolveReviewedBrief:createReviewedBriefResolver(reviewedBriefs)});
+   const legacyConfig=createProjectDocumentsConfig({environment});
+   must(legacyConfig,"LEGACY_CONFIG_REQUIRED");
+   docs=createProductionProjectDocuments({enabled:true,environment,postgres:cfg.runtime.postgres,serviceRoot:cfg.runtime.serviceRoot},{createRuntime:input=>createProjectDocumentsRuntime(input,{tokenVerifier:createStrictLegacyVerifier(input.config)})});
+   return await prepareTaskServer({productionInput,taskConfig,connections,logins,ownerBinding,activationManifest,resolveReviewedBrief:createReviewedBriefResolver(reviewedBriefs),legacyRuntime:docs,legacyConfig});
   }
   // The existing Project Documents runtime remains authoritative in LEGACY.
   must(!activationManifest,"LEGACY_MANIFEST");
