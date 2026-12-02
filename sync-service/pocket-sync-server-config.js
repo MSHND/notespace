@@ -148,6 +148,9 @@ function hostedFictionalConfig(environment, runtime) {
   const origin = runtime.trustedOrigin;
   const host = runtime.rpId;
   const db = new URL(runtime.postgres.connectionString);
+  // Expected name is independently bound by the deployment operator to the
+  // authenticated new database creation/readback receipt, never to this URL alone.
+  const dbName = required(environment, "POCKET_WE01_HOSTED_DB_NAME");
   const policyId = required(environment, "POCKET_WE01_HOSTED_POLICY_ID");
   const expiresAt = required(environment, "POCKET_WE01_HOSTED_EXPIRES_AT");
   const hostedOwnerAccountId = required(environment, "POCKET_WE01_HOSTED_OWNER_ACCOUNT_ID");
@@ -157,7 +160,8 @@ function hostedFictionalConfig(environment, runtime) {
       || required(environment, "RENDER_EXTERNAL_URL") !== origin
       || !/^dpg-[a-z0-9]+-a$/.test(db.hostname) || db.hostname === "dpg-da4nb8jtqb8s738ckppg-a"
       || db.hostname !== required(environment,"POCKET_WE01_HOSTED_DB_HOST")
-      || !["postgres:","postgresql:"].includes(db.protocol) || db.pathname !== "/pocket_we01_hosted"
+      || !["postgres:","postgresql:"].includes(db.protocol) || !/^[a-z_][a-z0-9_]{0,62}$/.test(dbName)
+      || db.pathname !== "/" + dbName
       || db.username !== "pocket_we01_hosted_user" || !db.password || db.search || db.hash
       || !/^we01-hosted-[a-f0-9-]{36}$/.test(policyId)
       || !/^[A-Za-z0-9_-]{43}$/.test(hostedOwnerAccountId)

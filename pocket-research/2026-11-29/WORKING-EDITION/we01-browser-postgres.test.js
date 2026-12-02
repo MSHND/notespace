@@ -1033,14 +1033,16 @@ function hostedWitnessConfig(){
   const policyId=process.env.WE01_HOSTED_POLICY_ID;
   const accessSecret=process.env.WE01_HOSTED_ALPHA_SECRET;
   const db=new URL(process.env.WE01_HOSTED_READONLY_DB);
+  // Future independent observer route only; expected name is from the DB receipt.
+  const dbName=process.env.WE01_HOSTED_DB_NAME;
   assert.match(origin,/^https:\/\/pocket-we01-fictional(?:-[a-z0-9]+)?\.onrender\.com$/);
   assert.match(commit,/^[a-f0-9]{40}$/);
   assert.match(policyId,/^we01-hosted-[a-f0-9-]{36}$/);
   assert.ok(typeof accessSecret==="string"&&accessSecret.length>=32);
   assert.ok(/^dpg-[a-z0-9]+-a$/.test(db.hostname)&&db.hostname!=="dpg-da4nb8jtqb8s738ckppg-a"
-    &&db.hostname===process.env.WE01_HOSTED_DB_HOST&&db.pathname==="/pocket_we01_hosted"
+    &&db.hostname===process.env.WE01_HOSTED_DB_HOST&&typeof dbName==="string"&&/^[a-z_][a-z0-9_]{0,62}$/.test(dbName)&&db.pathname==="/"+dbName
     &&db.username==="pocket_we01_witness"&&!!db.password);
-  return {origin,commit,policyId,accessSecret,db};
+  return {origin,commit,policyId,accessSecret,db,dbName};
 }
 async function runWritingWitness(t,hosted,paper=false){
   const db=hosted?.db||new URL(process.env.POCKET_SYNC_DATABASE_URL);
@@ -1058,7 +1060,7 @@ async function runWritingWitness(t,hosted,paper=false){
   if(hosted){
     origin=hosted.origin;policyId=hosted.policyId;
     const {rows:[identity]}=await sql.query("SELECT current_database() AS db, current_user AS role, current_setting('transaction_read_only') AS ro");
-    assert.deepEqual(identity,{db:"pocket_we01_hosted",role:"pocket_we01_witness",ro:"on"});
+    assert.deepEqual(identity,{db:hosted.dbName,role:"pocket_we01_witness",ro:"on"});
     for(const name of ["pocket_sync_records","pocket_sync_heads","pocket_sync_objects"]){
       const {rows:[r]}=await sql.query("SELECT has_table_privilege(current_user,$1,'INSERT,UPDATE,DELETE,TRUNCATE') AS writable",[name]);
       assert.equal(r.writable,false);
@@ -2693,11 +2695,26 @@ test("WE01 hosted policy: isolated configuration and native atomic enrolment",{t
     POCKET_SYNC_DATABASE_URL:"postgresql://pocket_we01_hosted_user:fictional-only@dpg-fictionaltest-a/pocket_we01_hosted",
     POCKET_ALPHA_ACCESS_SECRET:id(),POCKET_WE01_HOSTED_FICTIONAL:"1",POCKET_WE01_HOSTED_POLICY_ID:policyId,
     POCKET_WE01_HOSTED_EXPIRES_AT:expiresAt,POCKET_WE01_HOSTED_OWNER_ACCOUNT_ID:owner,
-    POCKET_WE01_HOSTED_DB_HOST:"dpg-fictionaltest-a",RENDER_EXTERNAL_URL:origin,RENDER_GIT_COMMIT:"a".repeat(40)};
+    POCKET_WE01_HOSTED_DB_HOST:"dpg-fictionaltest-a",POCKET_WE01_HOSTED_DB_NAME:"pocket_we01_hosted",RENDER_EXTERNAL_URL:origin,RENDER_GIT_COMMIT:"a".repeat(40)};
   const cfg=createProductionServerConfig({environment:env});
   assert.equal(cfg.hostedFictional.host,host);
   assert.equal(cfg.runtime.workingEditionPolicy.hostedOwnerAccountId,owner);
+  const assignedName="pocket_we01_hosted_uwxq";
+  const assigned={...env,POCKET_WE01_HOSTED_DB_NAME:assignedName,
+    POCKET_SYNC_DATABASE_URL:"postgresql://pocket_we01_hosted_user:fictional-only@dpg-fictionaltest-a/"+assignedName};
+  const assignedConfig=createProductionServerConfig({environment:assigned});
+  assert.equal(assignedConfig.hostedFictional.host,host);
+  assert.equal(assignedConfig.runtime.workingEditionPolicy.hostedOwnerAccountId,owner);
+  assert.equal(new URL(assignedConfig.runtime.postgres.connectionString).pathname,"/"+assignedName);
+  assert.throws(()=>createProductionServerConfig({environment:{...assigned,POCKET_WE01_HOSTED_DB_NAME:"pocket_we01_hosted"}}),
+    e=>e.code==="sync-server-config-invalid");
   const invalid=[
+    {POCKET_WE01_HOSTED_DB_NAME:undefined},{POCKET_WE01_HOSTED_DB_NAME:""},
+    {POCKET_WE01_HOSTED_DB_NAME:"pocket_we01_hosted_uwxq"},
+    {POCKET_WE01_HOSTED_DB_NAME:"../pocket_we01_hosted"},
+    {POCKET_WE01_HOSTED_DB_NAME:"pocket%5fwe01_hosted"},
+    {POCKET_SYNC_DATABASE_URL:"postgresql://pocket_we01_hosted_user:fictional-only@dpg-fictionaltest-a/pocket_we01_hosted_uwxq"},
+    {POCKET_SYNC_DATABASE_URL:"postgresql://wrong_user:fictional-only@dpg-fictionaltest-a/pocket_we01_hosted"},
     {POCKET_WE01_HOSTED_FICTIONAL:"0"},{POCKET_WE01_HOSTED_FICTIONAL:undefined},
     {POCKET_SYNC_RP_ID:"pocket.murrayhenderson.com.au",POCKET_SYNC_TRUSTED_ORIGIN:"https://pocket.murrayhenderson.com.au"},
     {RENDER_EXTERNAL_URL:"https://pocket-iqxe.onrender.com"},
@@ -2715,6 +2732,8 @@ test("WE01 hosted policy: isolated configuration and native atomic enrolment",{t
     POCKET_SYNC_DATABASE_URL:"postgresql://fictional:fictional@localhost/fictional"};
   assert.equal(createProductionServerConfig({environment:legacyEnv}).hostedFictional,undefined);
   assert.throws(()=>createProductionServerConfig({environment:{...legacyEnv,RENDER_EXTERNAL_URL:origin}}));
+  assert.throws(()=>createProductionServerConfig({environment:{...legacyEnv,POCKET_WE01_HOSTED_DB_NAME:"pocket_we01_hosted"}}),
+    e=>e.code==="sync-server-config-invalid");
   // Real disposable PostgreSQL transaction/unique-key witness; the controlled verifier
   // is used only in this test to synchronise two competing finish calls.
   const db=new URL(process.env.POCKET_SYNC_DATABASE_URL);
