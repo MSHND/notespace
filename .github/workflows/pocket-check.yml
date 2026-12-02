@@ -9,6 +9,7 @@ permissions:
 
 jobs:
   pocket-check:
+    if: "!(github.repository == 'MSHND/notespace' && github.event_name == 'push' && github.event.created == true && github.event.before == '0000000000000000000000000000000000000000' && github.run_attempt == 1 && github.event.head_commit.message == 'POCKET-HOSTED-PAPER16-RUNNER-K1' && (github.ref == 'refs/heads/verification/hosted-qualification-paper16-20261202' || github.ref == 'refs/heads/verification/hosted-functional-paper16-20261202'))"
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:

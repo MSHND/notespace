@@ -1,0 +1,1402 @@
+name: Pocket hosted Paper16 one-use runner
+
+on:
+  push:
+    branches:
+      - verification/hosted-qualification-paper16-20261202
+      - verification/hosted-functional-paper16-20261202
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pocket-hosted-paper16-k1
+  cancel-in-progress: false
+
+jobs:
+  qualification:
+    if: "github.repository == 'MSHND/notespace' && github.event_name == 'push' && github.event.created == true && github.event.before == '0000000000000000000000000000000000000000' && github.run_attempt == 1 && github.event.head_commit.message == 'POCKET-HOSTED-PAPER16-RUNNER-K1' && github.ref == 'refs/heads/verification/hosted-qualification-paper16-20261202'"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    env:
+      MODE: qualification
+    steps:
+      - name: Checkout immutable runner
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Establish exact Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.14.1'
+      - name: Verify runner and original app pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +x
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git log -1 --format=%B)" = "POCKET-HOSTED-PAPER16-RUNNER-K1"
+          test "$(git show -s --format=%P HEAD)" = "4081d392348efebdcb147c020c9929d9314d1389"
+          test "$(git diff --name-only 4081d392348efebdcb147c020c9929d9314d1389 HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/pocket-check.yml .github/workflows/pocket-hosted-paper16-functional.yml)"
+          test -z "$(git status --porcelain)"
+          if [[ "$MODE" == functional ]]; then
+            test "$GITHUB_SHA" = "$APPROVED_RUNNER_SHA"
+            test "$GITHUB_RUN_ID" = "$APPROVED_RUN_ID"
+            [[ "$APPROVED_CHROME_SHA" =~ ^[0-9a-f]{64}$ ]]
+          fi
+          git checkout --detach 4081d392348efebdcb147c020c9929d9314d1389
+          test "$(git rev-parse HEAD)" = 4081d392348efebdcb147c020c9929d9314d1389
+          test -z "$(git status --porcelain)"
+          test "$(node --version)" = v24.14.1
+          test "$(uname -m)" = x86_64
+          test "$(id -u)" -ne 0
+          test "$(git rev-parse HEAD^{tree})" = da263e12a6d72f3994ea1bbabfbae745565325c3
+          test "$(git rev-parse HEAD:sync-service/pocket-sync-server-config.js)" = a126f37cf553e0b55bcb897a2cd4dff70841424c
+          test "$(git rev-parse HEAD:pocket-research/2026-11-29/WORKING-EDITION/we01-browser-postgres.test.js)" = fb42855a0b0ddc8775bd5546db50e4b363d8d2fe
+          test "$(git rev-parse HEAD:pocket-research/2026-11-29/WORKING-EDITION/hosted-prep/guard.sh)" = 2d3c7740cdb13a2cac5e3705a99766706042e31a
+          test "$(git rev-parse HEAD:pocket-research/2026-11-29/WORKING-EDITION/hosted-prep/app-stage.sh)" = d511d3d15d6d962cef1045154cf02aaeb3e2913f
+          printf 'WE01_RUNNER_PINNED_PARENT=PASS\n'
+      - name: Restore isolated exact runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +x
+          # Credential-free preparation. No environment gate secret in this step.
+          test -z "$(git status --porcelain)"
+          npm ci --ignore-scripts --no-audit --no-fund
+          root="$(mktemp -d /tmp/pocket-we01-k1.XXXXXXXX)"
+          printf '%s\n' "$root" > "$RUNNER_TEMP/we01-k1-root"
+          chmod 700 "$root"
+          mkdir "$root/app" "$root/home" "$root/tmp"
+          cp -a . "$root/app/"
+          cd "$root"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
+            https://registry.npmjs.org/playwright-core/-/playwright-core-1.55.0.tgz -o playwright.tgz
+          test "$(openssl dgst -sha512 -binary playwright.tgz | openssl base64 -A)" = 'GvZs4vU3U5ro2nZpeiwyb0zuFaqb9sUiAJuyrWpcGouD8y9/HLgGbNRjIph7zU9D3hnPaisMl9zG9CgFi/biIg=='
+          mkdir -p "$root/app/node_modules/playwright-core"
+          tar -xzf playwright.tgz --strip-components=1 -C "$root/app/node_modules/playwright-core"
+          rm playwright.tgz
+          # Exact official CfT asset only. Independently compare Google Storage's
+          # object integrity metadata before any executable use; qualification reports
+          # the digest for separately reviewed, exact functional-run pinning.
+          url=https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.37/linux64/chrome-linux64.zip
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
+            https://googlechromelabs.github.io/chrome-for-testing/158.0.8127.37.json -o version.json
+          node -e 'const j=require(process.argv[1]);if(j.version!=="158.0.8127.37"||!j.downloads.chrome.some(x=>x.platform==="linux64"&&x.url===process.argv[2]))process.exit(1)' "$root/version.json" "$url"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
+            -D chrome.headers "$url" -o chrome.zip
+          md5="$(tr -d '\r' < chrome.headers | sed -nE 's/^[xX]-[gG]oog-[hH]ash:.*md5=([^, ]+).*/\1/p' | tail -1)"
+          test -n "$md5"
+          test "$md5" = "$(openssl dgst -md5 -binary chrome.zip | openssl base64 -A)"
+          sha="$(sha256sum chrome.zip | cut -d' ' -f1)"
+          if [[ "$MODE" == functional ]]; then test "$sha" = "$APPROVED_CHROME_SHA"; fi
+          printf 'WE01_CHROME_LINUX_SHA256=%s\n' "$sha"
+          unzip -q chrome.zip
+          rm chrome.zip chrome.headers version.json
+          test -x "$root/chrome-linux64/chrome"
+          test "$("$root/chrome-linux64/chrome" --version | awk '{print $NF}')" = 158.0.8127.37
+          test "$(node -p 'require(process.argv[1]).version' "$root/app/node_modules/playwright-core/package.json")" = 1.55.0
+          # Materialise only the exact reviewed smoke in the disposable detached checkout.
+          cat > "$root/app/pocket-research/2026-11-29/WORKING-EDITION/we01-hosted-functional-smoke.js" <<'WE01_EXACT_SMOKE_K1'
+          "use strict";
+          const assert=require("node:assert/strict");
+          const fs=require("node:fs");
+          const {execFileSync}=require("node:child_process");
+          const {chromium}=require("playwright-core");
+          const {POLICY,ROUTES}=require("../../../sync-service/pocket-sync-http-adapter.js");
+          const SERVICE_ROOT="/pocket-sync/v1";
+          async function installNativeAckFault(page) {
+            // Fault the acknowledgement of the actual native browser fetch, not a
+            // second APIRequestContext request that may change browser-only headers.
+            await page.addInitScript(({casPath}) => {
+              const nativeFetch = window.fetch.bind(window);
+              let armed = false, status = null, reason = "other";
+              const safe = new Set(["service-origin-rejected","service-request-context-invalid","service-session-invalid","service-session-expired","service-authorisation-failed","service-persistence-authority-transition-active","service-request-invalid","service-storage-failed","service-state-invalid","service-operation-reuse"]);
+              window.__we01NativeAckFault = Object.freeze({
+                arm() { armed = true; status = null; reason = "other"; },
+                stop() { armed = false; return {status, reason}; },
+              });
+              window.fetch = async (input, init) => {
+                if (!armed || typeof input !== "string" || init?.method !== "POST") return nativeFetch(input, init);
+                const url = new URL(input, location.href);
+                if (url.origin !== location.origin || url.pathname !== casPath) return nativeFetch(input, init);
+                const response = await nativeFetch(input, init);
+                status = response.status;
+                if (status !== 200) {
+                  try { const code = (await response.json())?.reason; if (safe.has(code)) reason = code; } catch (_error) {}
+                } else {
+                  try { await response.body?.cancel(); } catch (_error) {}
+                }
+                throw new TypeError("WE01 fictional acknowledgement unavailable");
+              };
+            }, {casPath: SERVICE_ROOT + ROUTES.compareAndSetShadowHead});
+          }
+          
+          async function openBrowser(browser, origin, nativeAckFault = false, paperPreview = false, hosted = null) {
+            const context = await browser.newContext({ ignoreHTTPSErrors: !hosted });
+            await context.route("**/*", (route) => new URL(route.request().url()).origin === origin
+              ? route.continue() : route.abort());
+            const page = await context.newPage();
+            if (nativeAckFault) await installNativeAckFault(page);
+            const cdp = await context.newCDPSession(page);
+            await cdp.send("WebAuthn.enable");
+            const { authenticatorId } = await cdp.send("WebAuthn.addVirtualAuthenticator", {
+              options: {
+                protocol: "ctap2", ctap2Version: "ctap2_1", transport: "internal",
+                hasResidentKey: true, hasUserVerification: true, hasPrf: true,
+                automaticPresenceSimulation: true, isUserVerified: true,
+              },
+            });
+            const responses = [];
+            page.on("response", (response) => {
+              const url = new URL(response.url());
+              if (url.origin === origin && url.pathname.startsWith(SERVICE_ROOT + "/")) {
+                responses.push({ route: url.pathname.slice(SERVICE_ROOT.length), response });
+              }
+            });
+            if (hosted) {
+              const denied = await context.request.post(origin + SERVICE_ROOT + ROUTES.beginRegistration, {data:{}});
+              try { assert.equal(denied.status(),404); } finally { await denied.dispose(); }
+              const gate=await page.goto(origin+"/pocket-alpha");
+              assert.equal(gate?.status(),200);
+              assert.equal(gate.headers()["x-pocket-build"],hosted.commit);
+              await page.locator("#accessCode").fill(hosted.accessSecret);
+              await page.getByRole("button",{name:"Continue",exact:true}).click();
+              await page.waitForURL(origin+"/");
+              const gateCookies=await context.cookies(origin);
+              const alpha=gateCookies.find(x=>x.name==="__Host-pocket-alpha-access");
+              assert.ok(alpha?.secure&&alpha.httpOnly&&alpha.sameSite==="Strict"&&alpha.path==="/");
+              assert.equal(gateCookies.some(x=>x.name===POLICY.sessionCookieName),false);
+              const cross=await context.request.post(origin+SERVICE_ROOT+ROUTES.beginRegistration,{
+                headers:{origin:"https://not-the-pocket.invalid","sec-fetch-site":"same-origin"},data:{}});
+              try { assert.equal(cross.status(),403); } finally { await cross.dispose(); }
+            }
+            if (paperPreview) {
+              // Preserve the reviewed static boundary: the former query entry must
+              // remain denied. No weakening of the server or its approved asset paths.
+              const denied = await context.request.get(origin + "/?we01-fictional=1");
+              try { assert.equal(denied.status(), 404); } finally { await denied.dispose(); }
+              console.log("WE01_WRITING_ENTRY query-denied");
+            }
+            const response = await page.goto(paperPreview ? origin + "/#we01-fictional" : origin);
+            if (paperPreview) console.log("WE01_WRITING_ENTRY status=" + (response?.status() ?? "none"));
+            assert.equal(response?.status(), 200);
+            if(hosted) {
+              assert.equal(response.headers()["x-pocket-build"],hosted.commit);
+              assert.match(response.headers()["content-security-policy"],/script-src 'self'/);
+              assert.match(response.headers()["strict-transport-security"]||"",/max-age=/);
+            }
+            if (paperPreview) {
+              assert.equal(new URL(page.url()).hash, "#we01-fictional");
+              assert.equal(await page.evaluate(() => location.search === "" && workingEditionPaperPreview() === true), true);
+              assert.equal(await page.evaluate(() => canShowPocketTree()), false);
+              assert.equal(await page.locator("#pocketIntegratedPaper").count(),0);
+              console.log("WE01_WRITING_ENTRY closed-preview-ready");
+            }
+            assert.equal(await page.evaluate(() => Boolean(window.isSecureContext
+              && window.PocketSyncActiveIntegration
+              && window.PocketStarlingRealTruthAdmission)), true);
+            return { context, page, cdp, authenticatorId, responses };
+          }
+          
+          
+          function contents(page) {
+            return page.evaluate(() => state.nodes.slice().sort((a, b) => a.order - b.order)
+              .map(({ id, parentId, label, details }) => ({ id, parentId, label, details })));
+          }
+          
+          
+          async function observeEditor(page,id,phase) {
+            const observed=await page.evaluate(id=>{
+              const inputs=Array.from(document.querySelectorAll("input.labelEdit"));
+              const editor=inputs.find(input=>input.getAttribute("data-edit-id")===id);
+              return {current:state.inlineEdit.id===id,mounted:!!editor,
+                focused:!!editor&&document.activeElement===editor,
+                visible:!!editor&&editor.getClientRects().length>0&&getComputedStyle(editor).visibility==="visible",
+                single:inputs.length===1,dialog:window.PocketSyncUi?.isDialogOpen?.()===true};
+            },id);
+            console.log("WE01_EDITOR phase="+phase+" current="+observed.current+" mounted="+observed.mounted
+              +" focused="+observed.focused+" visible="+observed.visible+" single="+observed.single+" dialog="+observed.dialog);
+            return observed;
+          }
+          async function typeAndCommit(page, id, text) {
+            const input = page.locator("input.labelEdit[data-edit-id="+JSON.stringify(id)+"]").filter({ visible: true });
+            try {
+              await input.waitFor({ state: "visible" });
+              assert.equal(await input.getAttribute("data-edit-id"), id);
+              await input.fill(text);
+              // Let already queued navigation/focus callbacks settle before Enter.
+              // Do not refocus, refill, or retry: prove the same visible editor survived.
+              await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+              const ready=await observeEditor(page,id,"before-enter");
+              assert.deepEqual(ready,{current:true,mounted:true,focused:true,visible:true,single:true,dialog:false});
+              assert.equal(await input.inputValue(),text);
+              await input.press("Enter");
+            } catch(error) {
+              await observeEditor(page,id,"failure").catch(()=>{});
+              throw error;
+            }
+            assert.equal(await page.evaluate((id) => state.inlineEdit.id === id, id), false);
+            const rows = await contents(page);
+            assert.equal(rows.filter((row) => row.id === id).length, 1);
+            assert.equal(rows.find((row) => row.id === id).label, text);
+          }
+          
+          
+          async function we01Door(page, action, selector, nextSelector) {
+            await page.locator("#treeRoot").getByRole("button",{name:action,exact:true}).click();
+            const choice=page.locator(selector+":visible");
+            const next=page.locator(".vaultDialogOverlay:has(#syncSetupTitle)").locator(nextSelector+":visible");
+            await choice.or(next).first().waitFor({state:"visible"});
+            if (await choice.isVisible()) await choice.click();
+            await next.waitFor({state:"visible"});
+          }
+          const WE01_SETUP_REASONS = new Set(["ownerless-account-ready","ownerless-activated","ownerless-attempt-exists","ownerless-first-create-unavailable","ownerless-foundation-unavailable","ownerless-target-stale","ownerless-local-staging-failed","ownerless-first-use-failed","ownerless-account-ready-failed","ownerless-account-binding-attention","ownerless-activation-state-invalid","first-create-authentication-failed","ownerless-content-committed","ownerless-device-envelope-committed","ownerless-prf-envelope-committed","ownerless-prf-envelope-skipped","ownerless-recovery-initialised","ownerless-recovery-copy-pending","ownerless-ready-for-adoption"]);
+          const WE01_SETUP_STAGES = new Set(["account-ready","content-committed","device-envelope-committed","prf-envelope-committed","prf-envelope-skipped","recovery-initialised","recovery-copy-pending","ready-for-adoption","adopted"]);
+          const WE01_SETUP_RESULTS = new Set(["idle","pending","ok","denied","blocked"]);
+          const WE01_SETUP_MODES = new Set(["ownerless-create","ownerless-continue","ownerless-attention"]);
+          const WE01_FIXTURE_STATES = new Set(["idle","pending","credential","prf","NotAllowedError","SecurityError","InvalidStateError","AbortError"]);
+          function setupLabel(set,value){return set.has(value)?value:"other";}
+          async function observeSetup(page){
+            const raw=await page.evaluate(()=>{
+              const overlay=document.querySelector(".vaultDialogOverlay:has(#syncSetupTitle)");
+              const primary=overlay?.querySelector(".vaultDialogPrimary");
+              return {mode:primary?.dataset.mode,result:overlay?.dataset.we01SetupResult,
+                reason:overlay?.dataset.we01SetupReason,stage:overlay?.dataset.we01SetupStage,
+                fixture:window.__we01SetupFixtureState?.(),dialog:!!overlay&&!overlay.hidden,
+                busy:!!primary?.disabled,focused:document.hasFocus()};
+            });
+            const v={mode:setupLabel(WE01_SETUP_MODES,raw.mode),result:setupLabel(WE01_SETUP_RESULTS,raw.result),
+              reason:setupLabel(WE01_SETUP_REASONS,raw.reason),stage:setupLabel(WE01_SETUP_STAGES,raw.stage),
+              fixture:setupLabel(WE01_FIXTURE_STATES,raw.fixture),dialog:raw.dialog===true,busy:raw.busy===true,focused:raw.focused===true};
+            console.log("WE01_SETUP mode="+v.mode+" result="+v.result+" reason="+v.reason+" stage="+v.stage
+              +" fixture="+v.fixture+" dialog="+v.dialog+" busy="+v.busy+" focused="+v.focused);
+            return v;
+          }
+          async function verifyPrimaryLanding(client){
+            const page=client.page;
+            const surface=page.getByRole("dialog",{name:"Paper writing surface",exact:true});
+            const field=surface.getByRole("textbox",{name:"Paper",exact:true});
+            await surface.waitFor({state:"visible"});
+            await page.waitForFunction(()=>document.activeElement?.id==="paperText"&&document.hasFocus(),null,{timeout:30000});
+            assert.equal(await field.inputValue(),"");
+            assert.equal(await field.isEditable(),true);
+            assert.equal(await surface.evaluate(node=>node.matches(":modal")),true);
+            assert.equal(await surface.getByRole("button",{name:"Filter",exact:true}).isEnabled(),true);
+            assert.equal(await surface.getByRole("button",{name:"Close editor",exact:true}).isEnabled(),true);
+            assert.equal(await page.evaluate(()=>canShowPocketTree()&&canModifyPocket()),true);
+            assert.equal(await page.evaluate(()=>PocketSyncUi.isDialogOpen()),false);
+            const before=await contents(page),offset=client.responses.length,pages=client.context.pages().length;
+            await surface.getByRole("button",{name:"Close editor",exact:true}).click();
+            await surface.waitFor({state:"hidden"});
+            assert.deepEqual(await contents(page),before);
+            assert.equal(client.responses.slice(offset).filter(x=>x.route===ROUTES.compareAndSetShadowHead).length,0);
+            assert.equal(await page.evaluate(()=>hasPocketUnsavedChanges()),false);
+            assert.equal(client.context.pages().length,pages);
+            // Ordinary rendering must not reopen Paper after the explicit Tree choice.
+            if(before.length) await page.locator("#search").fill("");
+            assert.equal(await surface.count(),0);
+          }
+          async function we01VisibleCreate(client) {
+            const {page,responses}=client;
+            const start=responses.length;
+            await page.evaluate(async()=>{
+              const directory=await navigator.storage.getDirectory();
+              window.showSaveFilePicker=()=>directory.getFileHandle("we01-fictional-recovery.json",{create:true});
+              const original=navigator.credentials.create;
+              let prf=null,fixture="idle";
+              navigator.credentials.create=async function(options){
+                fixture="pending";
+                try {
+                  const credential=await original.call(this,options);
+                  fixture="credential";
+                  const output=credential?.getClientExtensionResults().prf?.results?.first;
+                  if(output){
+                    prf={id:credential.id,salt:Array.from(new Uint8Array(options.publicKey.extensions.prf.eval.first)),output:Array.from(new Uint8Array(output))};
+                    fixture="prf";
+                  }
+                  return credential;
+                } catch(error) {
+                  fixture=["NotAllowedError","SecurityError","InvalidStateError","AbortError"].includes(error?.name)?error.name:"other";
+                  throw error;
+                }
+              };
+              window.__we01SetupFixtureState=()=>fixture;
+              window.__we01TakePrf=()=>{navigator.credentials.create=original;delete window.__we01SetupFixtureState;delete window.__we01TakePrf;return prf;};
+            });
+            try{
+              await we01Door(page,"New","#cmdNewSyncedPocket",".vaultDialogCreateAccount");
+              const dialog=page.locator(".vaultDialogOverlay:has(#syncSetupTitle)");
+              await dialog.getByRole("button",{name:"Create blank fictional Pocket",exact:true}).click();
+              console.log("WE01_WRITING_ENTRY create-selected");
+              const next=dialog.getByRole("button",{name:"Continue setup",exact:true});
+              const paper=page.getByRole("button",{name:"Write a thought",exact:true});
+              const visited=new Set();
+              for(let step=0;step<10;step++){
+                // Observe the settled stage rather than an old visible button.
+                await page.waitForFunction(()=>{
+                  const overlay=document.querySelector(".vaultDialogOverlay:has(#syncSetupTitle)");
+                  return ["ok","denied","blocked"].includes(overlay?.dataset.we01SetupResult)
+                    && !overlay?.querySelector(".vaultDialogPrimary")?.disabled;
+                },null,{timeout:45000});
+                const observed=await observeSetup(page);
+                assert.equal(observed.result,"ok","Visible setup must succeed without automatic retry");
+                assert.ok(WE01_SETUP_STAGES.has(observed.stage)&&!visited.has(observed.stage),"Setup must advance");
+                visited.add(observed.stage);
+                if(observed.stage==="adopted") break;
+                assert.equal(observed.mode,"ownerless-continue");
+                await next.waitFor({state:"visible"});
+                await next.click();
+              }
+              const observePaper=async phase=>{
+                const v=await page.evaluate(()=>{
+                  const button=document.querySelector("#treeRoot .we01BlankPaper .emptyStateAction");
+                  return {gate:canShowPocketTree()===true,shell:document.body.classList.contains("pocketShellOpen"),
+                    preview:document.querySelector("#treeRoot").classList.contains("we01PaperPreview"),
+                    blank:state.nodes.length===0,mounted:!!button,
+                    visible:!!button&&button.getClientRects().length>0&&getComputedStyle(button).visibility==="visible",
+                    focused:!!button&&document.activeElement===button,dialog:window.PocketSyncUi?.isDialogOpen?.()===true};
+                });
+                console.log("WE01_PAPER phase="+phase+" gate="+v.gate+" shell="+v.shell+" preview="+v.preview
+                  +" blank="+v.blank+" mounted="+v.mounted+" visible="+v.visible+" focused="+v.focused+" dialog="+v.dialog);
+                return v;
+              };
+              await observePaper("adopted");
+              try {
+                await page.locator(".vaultDialogOverlay:has(#syncSetupTitle)").waitFor({state:"hidden"});
+                await verifyPrimaryLanding(client);
+                await paper.waitFor({state:"visible"});
+                // The old empty-Tree entry remains focused after choosing Tree.
+                const ready=await observePaper("ready");
+                assert.deepEqual(ready,{gate:true,shell:true,preview:true,blank:true,mounted:true,visible:true,focused:true,dialog:false});
+              } catch(error) {
+                await observePaper("failure").catch(()=>{});
+                throw error;
+              }
+              console.log("WE01_WRITING_ENTRY blank-ready");
+              return await page.evaluate(()=>window.__we01TakePrf());
+            }finally{
+              await observeSetup(page).catch(()=>{});
+              // Bounded status only; no URLs, response bodies or identifiers.
+              const labels=new Map([[ROUTES.beginRegistration,"registration-begin"],[ROUTES.finishRegistration,"registration-finish"],
+                [ROUTES.readSyncedPocket,"account-binding"],[ROUTES.conditionalUpload,"content-upload"],
+                [ROUTES.addEnvelope,"envelope-add"],[ROUTES.initialiseRecovery,"recovery-init"]]);
+              for(const entry of responses.slice(start).filter(x=>labels.has(x.route)).slice(0,18)){
+                const code=entry.response.status();
+                if(Number.isInteger(code)&&code>=100&&code<=599)console.log("WE01_SETUP_HTTP route="+labels.get(entry.route)+" status="+code);
+              }
+              await page.evaluate(()=>window.__we01TakePrf?.()).catch(()=>{});
+            }
+          }
+          async function we01VisibleOpen(reader,writer,prf){
+            const {credentials}=await writer.cdp.send("WebAuthn.getCredentials",{authenticatorId:writer.authenticatorId});
+            assert.equal(credentials.length,1);
+            assert.equal(credentials[0].rpId,new URL(reader.page.url()).hostname);
+            await reader.cdp.send("WebAuthn.addCredential",{authenticatorId:reader.authenticatorId,credential:credentials[0]});
+            await writer.context.close();
+            assert.equal(writer.page.isClosed(),true);
+            await reader.page.evaluate(({id,salt,output})=>{
+              const native=navigator.credentials.get;
+              navigator.credentials.get=async function(options){
+                const credential=await native.call(this,options);
+                const input=options.publicKey.extensions?.prf?.eval?.first;
+                if(!input||credential?.getClientExtensionResults().prf?.results?.first)return credential;
+                const requested=Array.from(new Uint8Array(input));
+                if(credential?.id!==id||requested.length!==salt.length||!requested.every((v,i)=>v===salt[i]))
+                  throw new Error("Disposable PRF transfer scope mismatch");
+                Object.defineProperty(credential,"getClientExtensionResults",{value:()=>({prf:{results:{first:Uint8Array.from(output).buffer}}})});
+                return credential;
+              };
+              window.__we01RestoreGet=()=>{navigator.credentials.get=native;output.fill(0);delete window.__we01RestoreGet;};
+            },prf);
+            try{
+              await we01Door(reader.page,"Open","#cmdOpenSyncedPocket",".vaultDialogPrimary");
+              // Open may pass through the existing asynchronous recovery discovery.
+              // Wait for the actual Sync dialog action, not any hidden vault button.
+              await reader.page.locator(".vaultDialogOverlay:has(#syncSetupTitle)")
+                .getByRole("button",{name:"Open synced Pocket",exact:true}).click();
+              await reader.page.locator(".vaultDialogOverlay:has(#syncSetupTitle)").waitFor({state:"hidden"});
+              await verifyPrimaryLanding(reader);
+              await reader.page.locator(".we01PaperPreview .row[data-node-id]").first().waitFor({state:"visible"});
+            }finally{
+              await reader.page.evaluate(()=>window.__we01RestoreGet?.()).catch(()=>{});
+            }
+          }
+          
+          async function we01Filter(page,query,id){
+            const search=page.locator("#search");
+            await search.fill(query);
+            // A child can also match its authorised parent's path. Verify the exact
+            // visible row; do not require an unrelated selection change.
+            const row=page.locator(".we01PaperPreview .row[data-node-id="+JSON.stringify(id)+"]");
+            await row.waitFor({state:"visible"});
+            assert.equal(await row.getAttribute("data-node-id"),id);
+            assert.equal(await row.getByRole("button",{name:"Edit thought",exact:true}).count(),1);
+          }
+          
+          
+          const expected = "4081d392348efebdcb147c020c9929d9314d1389";
+          let phase="preflight",browser,prf,finished=false;
+          function mark(name){phase=name;console.log("WE01_SMOKE "+name+"=PASS");}
+          async function save(client){
+            const start=client.responses.length;
+            assert.equal(await client.page.evaluate(()=>hasPocketUnsavedChanges()),true);
+            await client.page.locator("#btnExportTree").click();
+            await client.page.waitForFunction(()=>!hasPocketUnsavedChanges(),null,{timeout:45000});
+            await assertAcceptedReceipt(client,start);
+          }
+          async function assertAcceptedReceipt(client,start){
+            const calls=client.responses.slice(start);
+            const settlements=calls.filter(x=>x.route===ROUTES.compareAndSetShadowHead&&x.response.request().postDataJSON().workingEdition==="settle");
+            assert.equal(settlements.length,1);assert.equal(settlements[0].response.status(),200);
+            const receipts=calls.filter(x=>x.route===ROUTES.readShadowHead&&x.response.request().postDataJSON().workingEdition==="receipt");
+            assert.equal(receipts.length,1);assert.equal(receipts[0].response.status(),200);
+            assert.equal((await receipts[0].response.json()).status,"committed");
+            assert.equal(calls.filter(x=>x.route===ROUTES.conditionalUpload).length,0);
+          }
+          const initialPaperText="Call electrician.\nA new Paper paragraph.";
+          async function paperText(page,id){
+            return page.evaluate(id=>PocketNodeContent.readNode(state.nodes.find(n=>n.id===id)).text,id);
+          }
+          async function capturePaper(client){
+            const page=client.page;
+            const entry=page.getByRole("button",{name:"Write on Paper",exact:true});
+            const surface=page.getByRole("dialog",{name:"Paper writing surface",exact:true});
+            const field=surface.getByRole("textbox",{name:"Paper",exact:true});
+            const start=client.responses.length;
+            await entry.click();
+            await field.waitFor({state:"visible"});
+            await page.waitForFunction(()=>document.activeElement?.id==="paperText");
+            assert.equal(await field.inputValue(),"");
+            assert.equal(await field.isEditable(),true);
+            assert.equal(await surface.evaluate(node=>node.matches(":modal")),true);
+            assert.deepEqual(await contents(page),[]);
+            await page.keyboard.type("Discard this fictional draft.");
+            assert.deepEqual(await contents(page),[]);
+            await surface.getByRole("button",{name:"Close editor",exact:true}).click();
+            await surface.getByRole("dialog",{name:"Unsaved changes"}).waitFor({state:"visible"});
+            await surface.getByRole("button",{name:"Exit without saving",exact:true}).click();
+            await surface.waitFor({state:"hidden"});
+            assert.deepEqual(await contents(page),[]);
+            assert.equal(await page.evaluate(()=>hasPocketUnsavedChanges()),false);
+            assert.equal(client.responses.slice(start).filter(x=>x.route===ROUTES.compareAndSetShadowHead).length,0);
+            await entry.click();
+            await field.waitFor({state:"visible"});
+            await page.waitForFunction(()=>document.activeElement?.id==="paperText");
+            await page.keyboard.type("Call electrician.");
+            await field.press("Enter");
+            await field.pressSequentially("A new Paper paragraph.");
+            assert.equal(await field.inputValue(),initialPaperText);
+            assert.deepEqual(await contents(page),[]);
+            const beforeSave=client.responses.length;
+            await surface.getByRole("button",{name:"save",exact:true}).click();
+            await surface.locator("#paperSaveState.saved").waitFor({state:"visible",timeout:45000});
+            assert.equal(await surface.locator("#paperSaveState").textContent(),"saved");
+            assert.equal(await page.evaluate(()=>hasPocketUnsavedChanges()),false);
+            await assertAcceptedReceipt(client,beforeSave);
+            const rows=await contents(page);
+            assert.equal(rows.length,1);
+            const root=rows[0].id;
+            assert.ok(root);
+            assert.equal(rows[0].label,"Call electrician.");
+            assert.equal(rows[0].parentId,"root");
+            assert.equal(await paperText(page,root),initialPaperText);
+            await surface.getByRole("button",{name:"Close editor",exact:true}).click();
+            await surface.waitFor({state:"hidden"});
+            await page.locator('.row[data-node-id='+JSON.stringify(root)+']').getByRole("button",{name:"Open Paper",exact:true}).waitFor({state:"visible"});
+            return root;
+          }
+          async function fresh(browser,origin,hosted){
+            const c=await openBrowser(browser,origin,false,true,hosted);
+            assert.deepEqual((await c.context.cookies(origin)).map(x=>x.name),["__Host-pocket-alpha-access"]);
+            assert.deepEqual(await contents(c.page),[]);
+            return c;
+          }
+          async function main(){
+            assert.equal(process.version,"v24.14.1");
+            assert.equal(require("playwright-core/package.json").version,"1.55.0");
+            assert.equal(execFileSync("git",["rev-parse","HEAD"],{cwd:__dirname,encoding:"utf8"}).trim(),expected);
+            const origin=process.env.WE01_HOSTED_ORIGIN;
+            assert.match(origin,/^https:\/\/pocket-we01-fictional(?:-[a-z0-9]+)?\.onrender\.com$/);
+            assert.equal(process.env.WE01_HOSTED_SHA,expected);
+            const deadline=Date.parse(process.env.WE01_HOSTED_EXPIRES_AT);
+            assert.ok(Number.isFinite(deadline)&&deadline-Date.now()>330000&&deadline-Date.now()<=5400000);
+            assert.ok(process.env.CHROME_BIN&&fs.statSync(process.env.CHROME_BIN).isFile());
+            assert.equal(Object.keys(process.env).some(k=>/^(POCKET_|RENDER_API_KEY$|DATABASE_URL$|WE01_HOSTED_READONLY_DB$|PGPASSWORD$)/.test(k)),false);
+            const accessSecret=fs.readFileSync(0,"utf8").trim();
+            assert.match(accessSecret,/^[A-Za-z0-9_-]{43,}$/);
+            const hosted={origin,commit:expected,accessSecret};
+            browser=await chromium.launch({executablePath:process.env.CHROME_BIN,headless:true,chromiumSandbox:true});
+            const a=await fresh(browser,origin,hosted);
+            await a.page.setViewportSize({width:390,height:844});
+            mark("gated_tls_headers_anonymous_cross_origin_denial");
+            phase="create_blank";prf=await we01VisibleCreate(a);
+            assert.equal(prf?.output.length,32);assert.deepEqual(await contents(a.page),[]);
+            mark("create_blank");
+            phase="capture";const input=a.page.locator("input.labelEdit:visible");
+            const root=await capturePaper(a);
+            mark("paper_capture_client_and_http_receipt");
+            await a.page.locator('.row[data-node-id='+JSON.stringify(root)+']').getByRole("button",{name:"Add child",exact:true}).click();
+            await input.waitFor({state:"visible"});const child=await input.getAttribute("data-edit-id");assert.ok(child&&child!==root);
+            await typeAndCommit(a.page,child,"Ask about downstairs lighting.");
+            const first=await contents(a.page);assert.equal(first.length,2);
+            assert.equal(first.find(x=>x.id===child).parentId,root);
+            await we01Filter(a.page,"light down about ask",child);await we01Filter(a.page,"elec cal",root);
+            await a.page.locator("#search").fill("");mark("capture_child_filter");
+            phase="save1";await save(a);mark("save1_client_and_http_receipt");
+            phase="fresh_open1";const b=await fresh(browser,origin,hosted);await b.page.setViewportSize({width:390,height:844});
+            const status=await b.page.evaluate(async ({root,route})=>(await fetch(root+route,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({apiVersion:1,operationId:crypto.randomUUID(),accountIntent:"create-new-account",deviceId:crypto.randomUUID()})})).status,{root:SERVICE_ROOT,route:ROUTES.beginRegistration});
+            assert.equal(status,409);mark("second_enrollment_denied");
+            phase="fresh_open1";await we01VisibleOpen(b,a,prf);assert.deepEqual(await contents(b.page),first);
+            assert.equal(await paperText(b.page,root),initialPaperText);
+            await we01Filter(b.page,"elec cal",root);await b.page.locator("#search").fill("");mark("fresh_open1_same_visible_rows");
+            phase="edit_save2";await b.page.locator('.row[data-node-id='+JSON.stringify(root)+']').getByRole("button",{name:"Edit thought",exact:true}).click();
+            await typeAndCommit(b.page,root,"Email electrician.");const second=await contents(b.page);
+            assert.deepEqual(second,first.map(x=>x.id===root?{...x,label:"Email electrician."}:x));
+            assert.equal(await paperText(b.page,root),initialPaperText);
+            await save(b);await we01Filter(b.page,"elec ema",root);await b.page.locator("#search").fill("");mark("edit_save2_client_and_http_receipt");
+            phase="fresh_open2";const c=await fresh(browser,origin,hosted);await we01VisibleOpen(c,b,prf);
+            assert.deepEqual(await contents(c.page),second);assert.equal(await paperText(c.page,root),initialPaperText);
+            await we01Filter(c.page,"elec ema",root);await we01Filter(c.page,"cal",root);mark("fresh_open2_same_edited_rows");
+          }
+          const timer=setTimeout(()=>{console.log("WE01_SMOKE STOP_TIMEOUT");process.exit(1)},320000);
+          (async()=>{try{await main();phase="browser_cleanup";await browser.close();browser=null;finished=true;}
+          catch{console.log("WE01_SMOKE STOP phase="+phase);process.exitCode=1;}
+          finally{prf?.output.fill(0);try{await browser?.close()}catch{process.exitCode=1;finished=false}clearTimeout(timer);
+          if(finished)console.log("WE01_SMOKE RESULT=FUNCTIONAL_PASS_ONLY");}})();
+          
+          WE01_EXACT_SMOKE_K1
+          test "$(wc -c < "$root/app/pocket-research/2026-11-29/WORKING-EDITION/we01-hosted-functional-smoke.js")" -eq 28625
+          test "$(sha256sum "$root/app/pocket-research/2026-11-29/WORKING-EDITION/we01-hosted-functional-smoke.js" | cut -d' ' -f1)" = 8cfa99486231038ef49224eca49f2c4fc8ff133a1863062f222e05310a628035
+          node --check "$root/app/pocket-research/2026-11-29/WORKING-EDITION/we01-hosted-functional-smoke.js"
+          # No global changes outside the ephemeral hosted VM. Separate UID is
+          # deliberately never granted sudo, and receives no runner/provider credentials.
+          user=we01k1
+          ! getent passwd "$user" >/dev/null
+          sudo useradd --no-create-home --home-dir "$root/home" --shell /usr/sbin/nologin "$user"
+          uid="$(id -u "$user")"
+          printf '%s\n' "$uid" > "$RUNNER_TEMP/we01-k1-uid"
+          sudo chown -R "$uid:$(id -g "$user")" "$root"
+          sudo chmod 700 "$root"
+          printf '%s\n' "$(command -v node)" > "$RUNNER_TEMP/we01-k1-node"
+          # Deny all IPv4 and IPv6 network traffic for this UID; the exact hosted
+          # destination is allowed only after the credential-free sandbox witness.
+          sudo iptables -I OUTPUT 1 -m owner --uid-owner "$uid" -j REJECT
+          sudo ip6tables -I OUTPUT 1 -m owner --uid-owner "$uid" -j REJECT
+          printf 'WE01_RUNTIME_RESTORED=PASS\n'
+      - name: Credential-free sandbox and timeout witness
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +x
+          root="$(cat "$RUNNER_TEMP/we01-k1-root")"
+          uid="$(cat "$RUNNER_TEMP/we01-k1-uid")"
+          node="$(cat "$RUNNER_TEMP/we01-k1-node")"
+          # Harmless positive control under the isolated UID: known-permitted scratch
+          # writes, and a process not already under an outer seccomp filter.
+          sudo -n -u we01k1 env -i HOME="$root/home" TMPDIR="$root/tmp" PATH=/usr/bin:/bin "$node" -e '
+          const fs=require("fs");const p=process.env.TMPDIR+"/control";
+          fs.writeFileSync(p,"control",{mode:0o600});if(fs.readFileSync(p,"utf8")!=="control")process.exit(1);fs.unlinkSync(p);
+          if(!/^Seccomp:\s*0$/m.test(fs.readFileSync("/proc/self/status","utf8")))process.exit(1)'
+          # No real network request: ordinary control reaches a listening local socket;
+          # the isolated UID must be refused while both owner-based deny rules exist.
+          "$node" -e 'const s=require("net").createServer(c=>c.end());s.listen(0,"127.0.0.1",()=>console.log(s.address().port));setTimeout(()=>s.close(),90000)' > "$RUNNER_TEMP/we01-k1-port" &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true' EXIT
+          for i in {1..40}; do [[ -s "$RUNNER_TEMP/we01-k1-port" ]] && break; sleep .1; done
+          port="$(cat "$RUNNER_TEMP/we01-k1-port")"
+          [[ "$port" =~ ^[0-9]+$ ]]
+          "$node" -e 'const c=require("net").connect(Number(process.argv[1]),"127.0.0.1",()=>{c.end();});c.on("error",()=>process.exit(1))' "$port"
+          sudo -n -u we01k1 env -i HOME="$root/home" TMPDIR="$root/tmp" PATH=/usr/bin:/bin "$node" -e '
+          const c=require("net").connect(Number(process.argv[1]),"127.0.0.1",()=>{c.destroy();process.exit(1)});
+          c.on("error",()=>process.exit(0));c.setTimeout(3000,()=>{c.destroy();process.exit(1)})' "$port"
+          sudo iptables -C OUTPUT -m owner --uid-owner "$uid" -j REJECT
+          sudo ip6tables -C OUTPUT -m owner --uid-owner "$uid" -j REJECT
+          # Keep the local control socket listening until the actual browser denial witness.
+          # Independent shell-side OS observation of actual renderer processes.
+          # Probe is a local data page only; no Pocket app or hosted request.
+          sudo -n -u we01k1 env -i HOME="$root/home" TMPDIR="$root/tmp" PATH=/usr/bin:/bin \
+            CHROME_BIN="$root/chrome-linux64/chrome" "$node" -e '
+          const {chromium}=require(process.argv[1]);(async()=>{const b=await chromium.launch({executablePath:process.env.CHROME_BIN,headless:true,chromiumSandbox:true});try{const p=await b.newPage();await p.goto("data:text/html,<title>fixture</title>");if(await p.title()!=="fixture")throw Error("fixture");let blocked=false;try{await p.goto("http://127.0.0.1:"+process.argv[2],{timeout:3000})}catch(e){blocked=/ERR_(CONNECTION_REFUSED|NETWORK_ACCESS_DENIED|ADDRESS_UNREACHABLE)/.test(String(e.message))}if(!blocked)throw Error("network witness");await p.goto("data:text/html,<title>fixture</title>");require("fs").writeFileSync(process.env.TMPDIR+"/sandbox-ready","ready");await new Promise(r=>setTimeout(r,15000))}finally{await b.close()}})().catch(()=>process.exit(1))' "$root/app/node_modules/playwright-core" "$port" >/dev/null 2>&1 &
+          probe=$!
+          for i in {1..100}; do sudo test -f "$root/tmp/sandbox-ready" && break; kill -0 "$probe" 2>/dev/null || exit 1; sleep .1; done
+          sudo test -f "$root/tmp/sandbox-ready"
+          renderers=0
+          while read -r pid args; do
+            [[ "$args" != *--no-sandbox* ]] || exit 1
+            if [[ "$args" == *--type=renderer* ]]; then
+              sudo grep -Eq '^Seccomp:[[:space:]]+2$' "/proc/$pid/status"
+              sudo grep -Eq '^NoNewPrivs:[[:space:]]+1$' "/proc/$pid/status"
+              test "$(sudo readlink "/proc/$pid/ns/pid")" != "$(readlink /proc/self/ns/pid)"
+              renderers=$((renderers+1))
+            fi
+          done < <(ps -ww -u "$uid" -o pid=,args=)
+          test "$renderers" -ge 1
+          wait "$probe"
+          "$node" -e 'const c=require("net").connect(Number(process.argv[1]),"127.0.0.1",()=>{c.end();});c.on("error",()=>process.exit(1))' "$port"
+          kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true
+          trap - EXIT
+          sudo rm -f "$root/tmp/sandbox-ready"
+          # No lingering browser processes after the observation.
+          ! pgrep -u "$uid" >/dev/null
+          # Check GNU timeout's actual bounded termination using harmless processes.
+          sudo -n -u we01k1 env -i HOME="$root/home" TMPDIR="$root/tmp" PATH=/usr/bin:/bin \
+            timeout --signal=TERM --kill-after=1s 2s bash -c 'sleep 60 & wait' && exit 1 || rc=$?
+          test "$rc" = 124
+          ! pgrep -u "$uid" >/dev/null
+          printf 'WE01_SANDBOX_RENDERERS=%s\nWE01_NETWORK_DENY_CONTROL=PASS\nWE01_TIMEOUT_CONTROL=PASS\n' "$renderers"
+      - name: Independent local cessation and cleanup
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +x
+          # Exact new UID / isolated directory only; no owner or provider processes.
+          if [[ -f "$RUNNER_TEMP/we01-k1-uid" ]]; then
+            uid="$(cat "$RUNNER_TEMP/we01-k1-uid")"
+            test "$uid" = "$(id -u we01k1)"
+            sudo pkill -TERM -u "$uid" || true
+            sleep 2
+            sudo pkill -KILL -u "$uid" || true
+            ! pgrep -u "$uid" >/dev/null
+            if [[ -f "$RUNNER_TEMP/we01-k1-ip" ]]; then
+              ip="$(cat "$RUNNER_TEMP/we01-k1-ip")"
+              if sudo iptables -C OUTPUT -m owner --uid-owner "$uid" -d "$ip" -p tcp --dport 443 -j ACCEPT; then sudo iptables -D OUTPUT -m owner --uid-owner "$uid" -d "$ip" -p tcp --dport 443 -j ACCEPT; fi
+            fi
+            if sudo iptables -C OUTPUT -m owner --uid-owner "$uid" -j REJECT; then sudo iptables -D OUTPUT -m owner --uid-owner "$uid" -j REJECT; fi
+            if sudo ip6tables -C OUTPUT -m owner --uid-owner "$uid" -j REJECT; then sudo ip6tables -D OUTPUT -m owner --uid-owner "$uid" -j REJECT; fi
+            sudo userdel we01k1
+          fi
+          if [[ -f "$RUNNER_TEMP/we01-k1-hosts" ]]; then sudo cp "$RUNNER_TEMP/we01-k1-hosts" /etc/hosts; fi
+          if [[ -f "$RUNNER_TEMP/we01-k1-root" ]]; then
+            root="$(cat "$RUNNER_TEMP/we01-k1-root")"
+            [[ "$root" =~ ^/tmp/pocket-we01-k1\.[A-Za-z0-9]+$ ]]
+            sudo rm -rf -- "$root"
+            test ! -e "$root"
+          fi
+          rm -f "$RUNNER_TEMP"/we01-k1-{root,uid,node,ip,hosts,port}
+          printf 'WE01_RUNNER_LOCAL_CLEANUP=PASS\n'
+  functional:
+    if: "github.repository == 'MSHND/notespace' && github.event_name == 'push' && github.event.created == true && github.event.before == '0000000000000000000000000000000000000000' && github.run_attempt == 1 && github.event.head_commit.message == 'POCKET-HOSTED-PAPER16-RUNNER-K1' && github.ref == 'refs/heads/verification/hosted-functional-paper16-20261202'"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    environment: pocket-paper16-fictional-k1
+    env:
+      MODE: functional
+    steps:
+      - name: Checkout immutable runner
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Establish exact Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.14.1'
+      - name: Verify runner and original app pins
+        env:
+          APPROVED_RUNNER_SHA: ${{ vars.WE01_RUNNER_SHA }}
+          APPROVED_RUN_ID: ${{ vars.WE01_RUN_ID }}
+          APPROVED_CHROME_SHA: ${{ vars.WE01_CHROME_LINUX_SHA256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +x
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git log -1 --format=%B)" = "POCKET-HOSTED-PAPER16-RUNNER-K1"
+          test "$(git show -s --format=%P HEAD)" = "4081d392348efebdcb147c020c9929d9314d1389"
+          test "$(git diff --name-only 4081d392348efebdcb147c020c9929d9314d1389 HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/pocket-check.yml .github/workflows/pocket-hosted-paper16-functional.yml)"
+          test -z "$(git status --porcelain)"
+          if [[ "$MODE" == functional ]]; then
+            test "$GITHUB_SHA" = "$APPROVED_RUNNER_SHA"
+            test "$GITHUB_RUN_ID" = "$APPROVED_RUN_ID"
+            [[ "$APPROVED_CHROME_SHA" =~ ^[0-9a-f]{64}$ ]]
+          fi
+          git checkout --detach 4081d392348efebdcb147c020c9929d9314d1389
+          test "$(git rev-parse HEAD)" = 4081d392348efebdcb147c020c9929d9314d1389
+          test -z "$(git status --porcelain)"
+          test "$(node --version)" = v24.14.1
+          test "$(uname -m)" = x86_64
+          test "$(id -u)" -ne 0
+          test "$(git rev-parse HEAD^{tree})" = da263e12a6d72f3994ea1bbabfbae745565325c3
+          test "$(git rev-parse HEAD:sync-service/pocket-sync-server-config.js)" = a126f37cf553e0b55bcb897a2cd4dff70841424c
+          test "$(git rev-parse HEAD:pocket-research/2026-11-29/WORKING-EDITION/we01-browser-postgres.test.js)" = fb42855a0b0ddc8775bd5546db50e4b363d8d2fe
+          test "$(git rev-parse HEAD:pocket-research/2026-11-29/WORKING-EDITION/hosted-prep/guard.sh)" = 2d3c7740cdb13a2cac5e3705a99766706042e31a
+          test "$(git rev-parse HEAD:pocket-research/2026-11-29/WORKING-EDITION/hosted-prep/app-stage.sh)" = d511d3d15d6d962cef1045154cf02aaeb3e2913f
+          printf 'WE01_RUNNER_PINNED_PARENT=PASS\n'
+      - name: Restore isolated exact runtime
+        env:
+          APPROVED_CHROME_SHA: ${{ vars.WE01_CHROME_LINUX_SHA256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +x
+          # Credential-free preparation. No environment gate secret in this step.
+          test -z "$(git status --porcelain)"
+          npm ci --ignore-scripts --no-audit --no-fund
+          root="$(mktemp -d /tmp/pocket-we01-k1.XXXXXXXX)"
+          printf '%s\n' "$root" > "$RUNNER_TEMP/we01-k1-root"
+          chmod 700 "$root"
+          mkdir "$root/app" "$root/home" "$root/tmp"
+          cp -a . "$root/app/"
+          cd "$root"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
+            https://registry.npmjs.org/playwright-core/-/playwright-core-1.55.0.tgz -o playwright.tgz
+          test "$(openssl dgst -sha512 -binary playwright.tgz | openssl base64 -A)" = 'GvZs4vU3U5ro2nZpeiwyb0zuFaqb9sUiAJuyrWpcGouD8y9/HLgGbNRjIph7zU9D3hnPaisMl9zG9CgFi/biIg=='
+          mkdir -p "$root/app/node_modules/playwright-core"
+          tar -xzf playwright.tgz --strip-components=1 -C "$root/app/node_modules/playwright-core"
+          rm playwright.tgz
+          # Exact official CfT asset only. Independently compare Google Storage's
+          # object integrity metadata before any executable use; qualification reports
+          # the digest for separately reviewed, exact functional-run pinning.
+          url=https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.37/linux64/chrome-linux64.zip
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
+            https://googlechromelabs.github.io/chrome-for-testing/158.0.8127.37.json -o version.json
+          node -e 'const j=require(process.argv[1]);if(j.version!=="158.0.8127.37"||!j.downloads.chrome.some(x=>x.platform==="linux64"&&x.url===process.argv[2]))process.exit(1)' "$root/version.json" "$url"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
+            -D chrome.headers "$url" -o chrome.zip
+          md5="$(tr -d '\r' < chrome.headers | sed -nE 's/^[xX]-[gG]oog-[hH]ash:.*md5=([^, ]+).*/\1/p' | tail -1)"
+          test -n "$md5"
+          test "$md5" = "$(openssl dgst -md5 -binary chrome.zip | openssl base64 -A)"
+          sha="$(sha256sum chrome.zip | cut -d' ' -f1)"
+          if [[ "$MODE" == functional ]]; then test "$sha" = "$APPROVED_CHROME_SHA"; fi
+          printf 'WE01_CHROME_LINUX_SHA256=%s\n' "$sha"
+          unzip -q chrome.zip
+          rm chrome.zip chrome.headers version.json
+          test -x "$root/chrome-linux64/chrome"
+          test "$("$root/chrome-linux64/chrome" --version | awk '{print $NF}')" = 158.0.8127.37
+          test "$(node -p 'require(process.argv[1]).version' "$root/app/node_modules/playwright-core/package.json")" = 1.55.0
+          # Materialise only the exact reviewed smoke in the disposable detached checkout.
+          cat > "$root/app/pocket-research/2026-11-29/WORKING-EDITION/we01-hosted-functional-smoke.js" <<'WE01_EXACT_SMOKE_K1'
+          "use strict";
+          const assert=require("node:assert/strict");
+          const fs=require("node:fs");
+          const {execFileSync}=require("node:child_process");
+          const {chromium}=require("playwright-core");
+          const {POLICY,ROUTES}=require("../../../sync-service/pocket-sync-http-adapter.js");
+          const SERVICE_ROOT="/pocket-sync/v1";
+          async function installNativeAckFault(page) {
+            // Fault the acknowledgement of the actual native browser fetch, not a
+            // second APIRequestContext request that may change browser-only headers.
+            await page.addInitScript(({casPath}) => {
+              const nativeFetch = window.fetch.bind(window);
+              let armed = false, status = null, reason = "other";
+              const safe = new Set(["service-origin-rejected","service-request-context-invalid","service-session-invalid","service-session-expired","service-authorisation-failed","service-persistence-authority-transition-active","service-request-invalid","service-storage-failed","service-state-invalid","service-operation-reuse"]);
+              window.__we01NativeAckFault = Object.freeze({
+                arm() { armed = true; status = null; reason = "other"; },
+                stop() { armed = false; return {status, reason}; },
+              });
+              window.fetch = async (input, init) => {
+                if (!armed || typeof input !== "string" || init?.method !== "POST") return nativeFetch(input, init);
+                const url = new URL(input, location.href);
+                if (url.origin !== location.origin || url.pathname !== casPath) return nativeFetch(input, init);
+                const response = await nativeFetch(input, init);
+                status = response.status;
+                if (status !== 200) {
+                  try { const code = (await response.json())?.reason; if (safe.has(code)) reason = code; } catch (_error) {}
+                } else {
+                  try { await response.body?.cancel(); } catch (_error) {}
+                }
+                throw new TypeError("WE01 fictional acknowledgement unavailable");
+              };
+            }, {casPath: SERVICE_ROOT + ROUTES.compareAndSetShadowHead});
+          }
+          
+          async function openBrowser(browser, origin, nativeAckFault = false, paperPreview = false, hosted = null) {
+            const context = await browser.newContext({ ignoreHTTPSErrors: !hosted });
+            await context.route("**/*", (route) => new URL(route.request().url()).origin === origin
+              ? route.continue() : route.abort());
+            const page = await context.newPage();
+            if (nativeAckFault) await installNativeAckFault(page);
+            const cdp = await context.newCDPSession(page);
+            await cdp.send("WebAuthn.enable");
+            const { authenticatorId } = await cdp.send("WebAuthn.addVirtualAuthenticator", {
+              options: {
+                protocol: "ctap2", ctap2Version: "ctap2_1", transport: "internal",
+                hasResidentKey: true, hasUserVerification: true, hasPrf: true,
+                automaticPresenceSimulation: true, isUserVerified: true,
+              },
+            });
+            const responses = [];
+            page.on("response", (response) => {
+              const url = new URL(response.url());
+              if (url.origin === origin && url.pathname.startsWith(SERVICE_ROOT + "/")) {
+                responses.push({ route: url.pathname.slice(SERVICE_ROOT.length), response });
+              }
+            });
+            if (hosted) {
+              const denied = await context.request.post(origin + SERVICE_ROOT + ROUTES.beginRegistration, {data:{}});
+              try { assert.equal(denied.status(),404); } finally { await denied.dispose(); }
+              const gate=await page.goto(origin+"/pocket-alpha");
+              assert.equal(gate?.status(),200);
+              assert.equal(gate.headers()["x-pocket-build"],hosted.commit);
+              await page.locator("#accessCode").fill(hosted.accessSecret);
+              await page.getByRole("button",{name:"Continue",exact:true}).click();
+              await page.waitForURL(origin+"/");
+              const gateCookies=await context.cookies(origin);
+              const alpha=gateCookies.find(x=>x.name==="__Host-pocket-alpha-access");
+              assert.ok(alpha?.secure&&alpha.httpOnly&&alpha.sameSite==="Strict"&&alpha.path==="/");
+              assert.equal(gateCookies.some(x=>x.name===POLICY.sessionCookieName),false);
+              const cross=await context.request.post(origin+SERVICE_ROOT+ROUTES.beginRegistration,{
+                headers:{origin:"https://not-the-pocket.invalid","sec-fetch-site":"same-origin"},data:{}});
+              try { assert.equal(cross.status(),403); } finally { await cross.dispose(); }
+            }
+            if (paperPreview) {
+              // Preserve the reviewed static boundary: the former query entry must
+              // remain denied. No weakening of the server or its approved asset paths.
+              const denied = await context.request.get(origin + "/?we01-fictional=1");
+              try { assert.equal(denied.status(), 404); } finally { await denied.dispose(); }
+              console.log("WE01_WRITING_ENTRY query-denied");
+            }
+            const response = await page.goto(paperPreview ? origin + "/#we01-fictional" : origin);
+            if (paperPreview) console.log("WE01_WRITING_ENTRY status=" + (response?.status() ?? "none"));
+            assert.equal(response?.status(), 200);
+            if(hosted) {
+              assert.equal(response.headers()["x-pocket-build"],hosted.commit);
+              assert.match(response.headers()["content-security-policy"],/script-src 'self'/);
+              assert.match(response.headers()["strict-transport-security"]||"",/max-age=/);
+            }
+            if (paperPreview) {
+              assert.equal(new URL(page.url()).hash, "#we01-fictional");
+              assert.equal(await page.evaluate(() => location.search === "" && workingEditionPaperPreview() === true), true);
+              assert.equal(await page.evaluate(() => canShowPocketTree()), false);
+              assert.equal(await page.locator("#pocketIntegratedPaper").count(),0);
+              console.log("WE01_WRITING_ENTRY closed-preview-ready");
+            }
+            assert.equal(await page.evaluate(() => Boolean(window.isSecureContext
+              && window.PocketSyncActiveIntegration
+              && window.PocketStarlingRealTruthAdmission)), true);
+            return { context, page, cdp, authenticatorId, responses };
+          }
+          
+          
+          function contents(page) {
+            return page.evaluate(() => state.nodes.slice().sort((a, b) => a.order - b.order)
+              .map(({ id, parentId, label, details }) => ({ id, parentId, label, details })));
+          }
+          
+          
+          async function observeEditor(page,id,phase) {
+            const observed=await page.evaluate(id=>{
+              const inputs=Array.from(document.querySelectorAll("input.labelEdit"));
+              const editor=inputs.find(input=>input.getAttribute("data-edit-id")===id);
+              return {current:state.inlineEdit.id===id,mounted:!!editor,
+                focused:!!editor&&document.activeElement===editor,
+                visible:!!editor&&editor.getClientRects().length>0&&getComputedStyle(editor).visibility==="visible",
+                single:inputs.length===1,dialog:window.PocketSyncUi?.isDialogOpen?.()===true};
+            },id);
+            console.log("WE01_EDITOR phase="+phase+" current="+observed.current+" mounted="+observed.mounted
+              +" focused="+observed.focused+" visible="+observed.visible+" single="+observed.single+" dialog="+observed.dialog);
+            return observed;
+          }
+          async function typeAndCommit(page, id, text) {
+            const input = page.locator("input.labelEdit[data-edit-id="+JSON.stringify(id)+"]").filter({ visible: true });
+            try {
+              await input.waitFor({ state: "visible" });
+              assert.equal(await input.getAttribute("data-edit-id"), id);
+              await input.fill(text);
+              // Let already queued navigation/focus callbacks settle before Enter.
+              // Do not refocus, refill, or retry: prove the same visible editor survived.
+              await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+              const ready=await observeEditor(page,id,"before-enter");
+              assert.deepEqual(ready,{current:true,mounted:true,focused:true,visible:true,single:true,dialog:false});
+              assert.equal(await input.inputValue(),text);
+              await input.press("Enter");
+            } catch(error) {
+              await observeEditor(page,id,"failure").catch(()=>{});
+              throw error;
+            }
+            assert.equal(await page.evaluate((id) => state.inlineEdit.id === id, id), false);
+            const rows = await contents(page);
+            assert.equal(rows.filter((row) => row.id === id).length, 1);
+            assert.equal(rows.find((row) => row.id === id).label, text);
+          }
+          
+          
+          async function we01Door(page, action, selector, nextSelector) {
+            await page.locator("#treeRoot").getByRole("button",{name:action,exact:true}).click();
+            const choice=page.locator(selector+":visible");
+            const next=page.locator(".vaultDialogOverlay:has(#syncSetupTitle)").locator(nextSelector+":visible");
+            await choice.or(next).first().waitFor({state:"visible"});
+            if (await choice.isVisible()) await choice.click();
+            await next.waitFor({state:"visible"});
+          }
+          const WE01_SETUP_REASONS = new Set(["ownerless-account-ready","ownerless-activated","ownerless-attempt-exists","ownerless-first-create-unavailable","ownerless-foundation-unavailable","ownerless-target-stale","ownerless-local-staging-failed","ownerless-first-use-failed","ownerless-account-ready-failed","ownerless-account-binding-attention","ownerless-activation-state-invalid","first-create-authentication-failed","ownerless-content-committed","ownerless-device-envelope-committed","ownerless-prf-envelope-committed","ownerless-prf-envelope-skipped","ownerless-recovery-initialised","ownerless-recovery-copy-pending","ownerless-ready-for-adoption"]);
+          const WE01_SETUP_STAGES = new Set(["account-ready","content-committed","device-envelope-committed","prf-envelope-committed","prf-envelope-skipped","recovery-initialised","recovery-copy-pending","ready-for-adoption","adopted"]);
+          const WE01_SETUP_RESULTS = new Set(["idle","pending","ok","denied","blocked"]);
+          const WE01_SETUP_MODES = new Set(["ownerless-create","ownerless-continue","ownerless-attention"]);
+          const WE01_FIXTURE_STATES = new Set(["idle","pending","credential","prf","NotAllowedError","SecurityError","InvalidStateError","AbortError"]);
+          function setupLabel(set,value){return set.has(value)?value:"other";}
+          async function observeSetup(page){
+            const raw=await page.evaluate(()=>{
+              const overlay=document.querySelector(".vaultDialogOverlay:has(#syncSetupTitle)");
+              const primary=overlay?.querySelector(".vaultDialogPrimary");
+              return {mode:primary?.dataset.mode,result:overlay?.dataset.we01SetupResult,
+                reason:overlay?.dataset.we01SetupReason,stage:overlay?.dataset.we01SetupStage,
+                fixture:window.__we01SetupFixtureState?.(),dialog:!!overlay&&!overlay.hidden,
+                busy:!!primary?.disabled,focused:document.hasFocus()};
+            });
+            const v={mode:setupLabel(WE01_SETUP_MODES,raw.mode),result:setupLabel(WE01_SETUP_RESULTS,raw.result),
+              reason:setupLabel(WE01_SETUP_REASONS,raw.reason),stage:setupLabel(WE01_SETUP_STAGES,raw.stage),
+              fixture:setupLabel(WE01_FIXTURE_STATES,raw.fixture),dialog:raw.dialog===true,busy:raw.busy===true,focused:raw.focused===true};
+            console.log("WE01_SETUP mode="+v.mode+" result="+v.result+" reason="+v.reason+" stage="+v.stage
+              +" fixture="+v.fixture+" dialog="+v.dialog+" busy="+v.busy+" focused="+v.focused);
+            return v;
+          }
+          async function verifyPrimaryLanding(client){
+            const page=client.page;
+            const surface=page.getByRole("dialog",{name:"Paper writing surface",exact:true});
+            const field=surface.getByRole("textbox",{name:"Paper",exact:true});
+            await surface.waitFor({state:"visible"});
+            await page.waitForFunction(()=>document.activeElement?.id==="paperText"&&document.hasFocus(),null,{timeout:30000});
+            assert.equal(await field.inputValue(),"");
+            assert.equal(await field.isEditable(),true);
+            assert.equal(await surface.evaluate(node=>node.matches(":modal")),true);
+            assert.equal(await surface.getByRole("button",{name:"Filter",exact:true}).isEnabled(),true);
+            assert.equal(await surface.getByRole("button",{name:"Close editor",exact:true}).isEnabled(),true);
+            assert.equal(await page.evaluate(()=>canShowPocketTree()&&canModifyPocket()),true);
+            assert.equal(await page.evaluate(()=>PocketSyncUi.isDialogOpen()),false);
+            const before=await contents(page),offset=client.responses.length,pages=client.context.pages().length;
+            await surface.getByRole("button",{name:"Close editor",exact:true}).click();
+            await surface.waitFor({state:"hidden"});
+            assert.deepEqual(await contents(page),before);
+            assert.equal(client.responses.slice(offset).filter(x=>x.route===ROUTES.compareAndSetShadowHead).length,0);
+            assert.equal(await page.evaluate(()=>hasPocketUnsavedChanges()),false);
+            assert.equal(client.context.pages().length,pages);
+            // Ordinary rendering must not reopen Paper after the explicit Tree choice.
+            if(before.length) await page.locator("#search").fill("");
+            assert.equal(await surface.count(),0);
+          }
+          async function we01VisibleCreate(client) {
+            const {page,responses}=client;
+            const start=responses.length;
+            await page.evaluate(async()=>{
+              const directory=await navigator.storage.getDirectory();
+              window.showSaveFilePicker=()=>directory.getFileHandle("we01-fictional-recovery.json",{create:true});
+              const original=navigator.credentials.create;
+              let prf=null,fixture="idle";
+              navigator.credentials.create=async function(options){
+                fixture="pending";
+                try {
+                  const credential=await original.call(this,options);
+                  fixture="credential";
+                  const output=credential?.getClientExtensionResults().prf?.results?.first;
+                  if(output){
+                    prf={id:credential.id,salt:Array.from(new Uint8Array(options.publicKey.extensions.prf.eval.first)),output:Array.from(new Uint8Array(output))};
+                    fixture="prf";
+                  }
+                  return credential;
+                } catch(error) {
+                  fixture=["NotAllowedError","SecurityError","InvalidStateError","AbortError"].includes(error?.name)?error.name:"other";
+                  throw error;
+                }
+              };
+              window.__we01SetupFixtureState=()=>fixture;
+              window.__we01TakePrf=()=>{navigator.credentials.create=original;delete window.__we01SetupFixtureState;delete window.__we01TakePrf;return prf;};
+            });
+            try{
+              await we01Door(page,"New","#cmdNewSyncedPocket",".vaultDialogCreateAccount");
+              const dialog=page.locator(".vaultDialogOverlay:has(#syncSetupTitle)");
+              await dialog.getByRole("button",{name:"Create blank fictional Pocket",exact:true}).click();
+              console.log("WE01_WRITING_ENTRY create-selected");
+              const next=dialog.getByRole("button",{name:"Continue setup",exact:true});
+              const paper=page.getByRole("button",{name:"Write a thought",exact:true});
+              const visited=new Set();
+              for(let step=0;step<10;step++){
+                // Observe the settled stage rather than an old visible button.
+                await page.waitForFunction(()=>{
+                  const overlay=document.querySelector(".vaultDialogOverlay:has(#syncSetupTitle)");
+                  return ["ok","denied","blocked"].includes(overlay?.dataset.we01SetupResult)
+                    && !overlay?.querySelector(".vaultDialogPrimary")?.disabled;
+                },null,{timeout:45000});
+                const observed=await observeSetup(page);
+                assert.equal(observed.result,"ok","Visible setup must succeed without automatic retry");
+                assert.ok(WE01_SETUP_STAGES.has(observed.stage)&&!visited.has(observed.stage),"Setup must advance");
+                visited.add(observed.stage);
+                if(observed.stage==="adopted") break;
+                assert.equal(observed.mode,"ownerless-continue");
+                await next.waitFor({state:"visible"});
+                await next.click();
+              }
+              const observePaper=async phase=>{
+                const v=await page.evaluate(()=>{
+                  const button=document.querySelector("#treeRoot .we01BlankPaper .emptyStateAction");
+                  return {gate:canShowPocketTree()===true,shell:document.body.classList.contains("pocketShellOpen"),
+                    preview:document.querySelector("#treeRoot").classList.contains("we01PaperPreview"),
+                    blank:state.nodes.length===0,mounted:!!button,
+                    visible:!!button&&button.getClientRects().length>0&&getComputedStyle(button).visibility==="visible",
+                    focused:!!button&&document.activeElement===button,dialog:window.PocketSyncUi?.isDialogOpen?.()===true};
+                });
+                console.log("WE01_PAPER phase="+phase+" gate="+v.gate+" shell="+v.shell+" preview="+v.preview
+                  +" blank="+v.blank+" mounted="+v.mounted+" visible="+v.visible+" focused="+v.focused+" dialog="+v.dialog);
+                return v;
+              };
+              await observePaper("adopted");
+              try {
+                await page.locator(".vaultDialogOverlay:has(#syncSetupTitle)").waitFor({state:"hidden"});
+                await verifyPrimaryLanding(client);
+                await paper.waitFor({state:"visible"});
+                // The old empty-Tree entry remains focused after choosing Tree.
+                const ready=await observePaper("ready");
+                assert.deepEqual(ready,{gate:true,shell:true,preview:true,blank:true,mounted:true,visible:true,focused:true,dialog:false});
+              } catch(error) {
+                await observePaper("failure").catch(()=>{});
+                throw error;
+              }
+              console.log("WE01_WRITING_ENTRY blank-ready");
+              return await page.evaluate(()=>window.__we01TakePrf());
+            }finally{
+              await observeSetup(page).catch(()=>{});
+              // Bounded status only; no URLs, response bodies or identifiers.
+              const labels=new Map([[ROUTES.beginRegistration,"registration-begin"],[ROUTES.finishRegistration,"registration-finish"],
+                [ROUTES.readSyncedPocket,"account-binding"],[ROUTES.conditionalUpload,"content-upload"],
+                [ROUTES.addEnvelope,"envelope-add"],[ROUTES.initialiseRecovery,"recovery-init"]]);
+              for(const entry of responses.slice(start).filter(x=>labels.has(x.route)).slice(0,18)){
+                const code=entry.response.status();
+                if(Number.isInteger(code)&&code>=100&&code<=599)console.log("WE01_SETUP_HTTP route="+labels.get(entry.route)+" status="+code);
+              }
+              await page.evaluate(()=>window.__we01TakePrf?.()).catch(()=>{});
+            }
+          }
+          async function we01VisibleOpen(reader,writer,prf){
+            const {credentials}=await writer.cdp.send("WebAuthn.getCredentials",{authenticatorId:writer.authenticatorId});
+            assert.equal(credentials.length,1);
+            assert.equal(credentials[0].rpId,new URL(reader.page.url()).hostname);
+            await reader.cdp.send("WebAuthn.addCredential",{authenticatorId:reader.authenticatorId,credential:credentials[0]});
+            await writer.context.close();
+            assert.equal(writer.page.isClosed(),true);
+            await reader.page.evaluate(({id,salt,output})=>{
+              const native=navigator.credentials.get;
+              navigator.credentials.get=async function(options){
+                const credential=await native.call(this,options);
+                const input=options.publicKey.extensions?.prf?.eval?.first;
+                if(!input||credential?.getClientExtensionResults().prf?.results?.first)return credential;
+                const requested=Array.from(new Uint8Array(input));
+                if(credential?.id!==id||requested.length!==salt.length||!requested.every((v,i)=>v===salt[i]))
+                  throw new Error("Disposable PRF transfer scope mismatch");
+                Object.defineProperty(credential,"getClientExtensionResults",{value:()=>({prf:{results:{first:Uint8Array.from(output).buffer}}})});
+                return credential;
+              };
+              window.__we01RestoreGet=()=>{navigator.credentials.get=native;output.fill(0);delete window.__we01RestoreGet;};
+            },prf);
+            try{
+              await we01Door(reader.page,"Open","#cmdOpenSyncedPocket",".vaultDialogPrimary");
+              // Open may pass through the existing asynchronous recovery discovery.
+              // Wait for the actual Sync dialog action, not any hidden vault button.
+              await reader.page.locator(".vaultDialogOverlay:has(#syncSetupTitle)")
+                .getByRole("button",{name:"Open synced Pocket",exact:true}).click();
+              await reader.page.locator(".vaultDialogOverlay:has(#syncSetupTitle)").waitFor({state:"hidden"});
+              await verifyPrimaryLanding(reader);
+              await reader.page.locator(".we01PaperPreview .row[data-node-id]").first().waitFor({state:"visible"});
+            }finally{
+              await reader.page.evaluate(()=>window.__we01RestoreGet?.()).catch(()=>{});
+            }
+          }
+          
+          async function we01Filter(page,query,id){
+            const search=page.locator("#search");
+            await search.fill(query);
+            // A child can also match its authorised parent's path. Verify the exact
+            // visible row; do not require an unrelated selection change.
+            const row=page.locator(".we01PaperPreview .row[data-node-id="+JSON.stringify(id)+"]");
+            await row.waitFor({state:"visible"});
+            assert.equal(await row.getAttribute("data-node-id"),id);
+            assert.equal(await row.getByRole("button",{name:"Edit thought",exact:true}).count(),1);
+          }
+          
+          
+          const expected = "4081d392348efebdcb147c020c9929d9314d1389";
+          let phase="preflight",browser,prf,finished=false;
+          function mark(name){phase=name;console.log("WE01_SMOKE "+name+"=PASS");}
+          async function save(client){
+            const start=client.responses.length;
+            assert.equal(await client.page.evaluate(()=>hasPocketUnsavedChanges()),true);
+            await client.page.locator("#btnExportTree").click();
+            await client.page.waitForFunction(()=>!hasPocketUnsavedChanges(),null,{timeout:45000});
+            await assertAcceptedReceipt(client,start);
+          }
+          async function assertAcceptedReceipt(client,start){
+            const calls=client.responses.slice(start);
+            const settlements=calls.filter(x=>x.route===ROUTES.compareAndSetShadowHead&&x.response.request().postDataJSON().workingEdition==="settle");
+            assert.equal(settlements.length,1);assert.equal(settlements[0].response.status(),200);
+            const receipts=calls.filter(x=>x.route===ROUTES.readShadowHead&&x.response.request().postDataJSON().workingEdition==="receipt");
+            assert.equal(receipts.length,1);assert.equal(receipts[0].response.status(),200);
+            assert.equal((await receipts[0].response.json()).status,"committed");
+            assert.equal(calls.filter(x=>x.route===ROUTES.conditionalUpload).length,0);
+          }
+          const initialPaperText="Call electrician.\nA new Paper paragraph.";
+          async function paperText(page,id){
+            return page.evaluate(id=>PocketNodeContent.readNode(state.nodes.find(n=>n.id===id)).text,id);
+          }
+          async function capturePaper(client){
+            const page=client.page;
+            const entry=page.getByRole("button",{name:"Write on Paper",exact:true});
+            const surface=page.getByRole("dialog",{name:"Paper writing surface",exact:true});
+            const field=surface.getByRole("textbox",{name:"Paper",exact:true});
+            const start=client.responses.length;
+            await entry.click();
+            await field.waitFor({state:"visible"});
+            await page.waitForFunction(()=>document.activeElement?.id==="paperText");
+            assert.equal(await field.inputValue(),"");
+            assert.equal(await field.isEditable(),true);
+            assert.equal(await surface.evaluate(node=>node.matches(":modal")),true);
+            assert.deepEqual(await contents(page),[]);
+            await page.keyboard.type("Discard this fictional draft.");
+            assert.deepEqual(await contents(page),[]);
+            await surface.getByRole("button",{name:"Close editor",exact:true}).click();
+            await surface.getByRole("dialog",{name:"Unsaved changes"}).waitFor({state:"visible"});
+            await surface.getByRole("button",{name:"Exit without saving",exact:true}).click();
+            await surface.waitFor({state:"hidden"});
+            assert.deepEqual(await contents(page),[]);
+            assert.equal(await page.evaluate(()=>hasPocketUnsavedChanges()),false);
+            assert.equal(client.responses.slice(start).filter(x=>x.route===ROUTES.compareAndSetShadowHead).length,0);
+            await entry.click();
+            await field.waitFor({state:"visible"});
+            await page.waitForFunction(()=>document.activeElement?.id==="paperText");
+            await page.keyboard.type("Call electrician.");
+            await field.press("Enter");
+            await field.pressSequentially("A new Paper paragraph.");
+            assert.equal(await field.inputValue(),initialPaperText);
+            assert.deepEqual(await contents(page),[]);
+            const beforeSave=client.responses.length;
+            await surface.getByRole("button",{name:"save",exact:true}).click();
+            await surface.locator("#paperSaveState.saved").waitFor({state:"visible",timeout:45000});
+            assert.equal(await surface.locator("#paperSaveState").textContent(),"saved");
+            assert.equal(await page.evaluate(()=>hasPocketUnsavedChanges()),false);
+            await assertAcceptedReceipt(client,beforeSave);
+            const rows=await contents(page);
+            assert.equal(rows.length,1);
+            const root=rows[0].id;
+            assert.ok(root);
+            assert.equal(rows[0].label,"Call electrician.");
+            assert.equal(rows[0].parentId,"root");
+            assert.equal(await paperText(page,root),initialPaperText);
+            await surface.getByRole("button",{name:"Close editor",exact:true}).click();
+            await surface.waitFor({state:"hidden"});
+            await page.locator('.row[data-node-id='+JSON.stringify(root)+']').getByRole("button",{name:"Open Paper",exact:true}).waitFor({state:"visible"});
+            return root;
+          }
+          async function fresh(browser,origin,hosted){
+            const c=await openBrowser(browser,origin,false,true,hosted);
+            assert.deepEqual((await c.context.cookies(origin)).map(x=>x.name),["__Host-pocket-alpha-access"]);
+            assert.deepEqual(await contents(c.page),[]);
+            return c;
+          }
+          async function main(){
+            assert.equal(process.version,"v24.14.1");
+            assert.equal(require("playwright-core/package.json").version,"1.55.0");
+            assert.equal(execFileSync("git",["rev-parse","HEAD"],{cwd:__dirname,encoding:"utf8"}).trim(),expected);
+            const origin=process.env.WE01_HOSTED_ORIGIN;
+            assert.match(origin,/^https:\/\/pocket-we01-fictional(?:-[a-z0-9]+)?\.onrender\.com$/);
+            assert.equal(process.env.WE01_HOSTED_SHA,expected);
+            const deadline=Date.parse(process.env.WE01_HOSTED_EXPIRES_AT);
+            assert.ok(Number.isFinite(deadline)&&deadline-Date.now()>330000&&deadline-Date.now()<=5400000);
+            assert.ok(process.env.CHROME_BIN&&fs.statSync(process.env.CHROME_BIN).isFile());
+            assert.equal(Object.keys(process.env).some(k=>/^(POCKET_|RENDER_API_KEY$|DATABASE_URL$|WE01_HOSTED_READONLY_DB$|PGPASSWORD$)/.test(k)),false);
+            const accessSecret=fs.readFileSync(0,"utf8").trim();
+            assert.match(accessSecret,/^[A-Za-z0-9_-]{43,}$/);
+            const hosted={origin,commit:expected,accessSecret};
+            browser=await chromium.launch({executablePath:process.env.CHROME_BIN,headless:true,chromiumSandbox:true});
+            const a=await fresh(browser,origin,hosted);
+            await a.page.setViewportSize({width:390,height:844});
+            mark("gated_tls_headers_anonymous_cross_origin_denial");
+            phase="create_blank";prf=await we01VisibleCreate(a);
+            assert.equal(prf?.output.length,32);assert.deepEqual(await contents(a.page),[]);
+            mark("create_blank");
+            phase="capture";const input=a.page.locator("input.labelEdit:visible");
+            const root=await capturePaper(a);
+            mark("paper_capture_client_and_http_receipt");
+            await a.page.locator('.row[data-node-id='+JSON.stringify(root)+']').getByRole("button",{name:"Add child",exact:true}).click();
+            await input.waitFor({state:"visible"});const child=await input.getAttribute("data-edit-id");assert.ok(child&&child!==root);
+            await typeAndCommit(a.page,child,"Ask about downstairs lighting.");
+            const first=await contents(a.page);assert.equal(first.length,2);
+            assert.equal(first.find(x=>x.id===child).parentId,root);
+            await we01Filter(a.page,"light down about ask",child);await we01Filter(a.page,"elec cal",root);
+            await a.page.locator("#search").fill("");mark("capture_child_filter");
+            phase="save1";await save(a);mark("save1_client_and_http_receipt");
+            phase="fresh_open1";const b=await fresh(browser,origin,hosted);await b.page.setViewportSize({width:390,height:844});
+            const status=await b.page.evaluate(async ({root,route})=>(await fetch(root+route,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({apiVersion:1,operationId:crypto.randomUUID(),accountIntent:"create-new-account",deviceId:crypto.randomUUID()})})).status,{root:SERVICE_ROOT,route:ROUTES.beginRegistration});
+            assert.equal(status,409);mark("second_enrollment_denied");
+            phase="fresh_open1";await we01VisibleOpen(b,a,prf);assert.deepEqual(await contents(b.page),first);
+            assert.equal(await paperText(b.page,root),initialPaperText);
+            await we01Filter(b.page,"elec cal",root);await b.page.locator("#search").fill("");mark("fresh_open1_same_visible_rows");
+            phase="edit_save2";await b.page.locator('.row[data-node-id='+JSON.stringify(root)+']').getByRole("button",{name:"Edit thought",exact:true}).click();
+            await typeAndCommit(b.page,root,"Email electrician.");const second=await contents(b.page);
+            assert.deepEqual(second,first.map(x=>x.id===root?{...x,label:"Email electrician."}:x));
+            assert.equal(await paperText(b.page,root),initialPaperText);
+            await save(b);await we01Filter(b.page,"elec ema",root);await b.page.locator("#search").fill("");mark("edit_save2_client_and_http_receipt");
+            phase="fresh_open2";const c=await fresh(browser,origin,hosted);await we01VisibleOpen(c,b,prf);
+            assert.deepEqual(await contents(c.page),second);assert.equal(await paperText(c.page,root),initialPaperText);
+            await we01Filter(c.page,"elec ema",root);await we01Filter(c.page,"cal",root);mark("fresh_open2_same_edited_rows");
+          }
+          const timer=setTimeout(()=>{console.log("WE01_SMOKE STOP_TIMEOUT");process.exit(1)},320000);
+          (async()=>{try{await main();phase="browser_cleanup";await browser.close();browser=null;finished=true;}
+          catch{console.log("WE01_SMOKE STOP phase="+phase);process.exitCode=1;}
+          finally{prf?.output.fill(0);try{await browser?.close()}catch{process.exitCode=1;finished=false}clearTimeout(timer);
+          if(finished)console.log("WE01_SMOKE RESULT=FUNCTIONAL_PASS_ONLY");}})();
+          
+          WE01_EXACT_SMOKE_K1
+          test "$(wc -c < "$root/app/pocket-research/2026-11-29/WORKING-EDITION/we01-hosted-functional-smoke.js")" -eq 28625
+          test "$(sha256sum "$root/app/pocket-research/2026-11-29/WORKING-EDITION/we01-hosted-functional-smoke.js" | cut -d' ' -f1)" = 8cfa99486231038ef49224eca49f2c4fc8ff133a1863062f222e05310a628035
+          node --check "$root/app/pocket-research/2026-11-29/WORKING-EDITION/we01-hosted-functional-smoke.js"
+          # No global changes outside the ephemeral hosted VM. Separate UID is
+          # deliberately never granted sudo, and receives no runner/provider credentials.
+          user=we01k1
+          ! getent passwd "$user" >/dev/null
+          sudo useradd --no-create-home --home-dir "$root/home" --shell /usr/sbin/nologin "$user"
+          uid="$(id -u "$user")"
+          printf '%s\n' "$uid" > "$RUNNER_TEMP/we01-k1-uid"
+          sudo chown -R "$uid:$(id -g "$user")" "$root"
+          sudo chmod 700 "$root"
+          printf '%s\n' "$(command -v node)" > "$RUNNER_TEMP/we01-k1-node"
+          # Deny all IPv4 and IPv6 network traffic for this UID; the exact hosted
+          # destination is allowed only after the credential-free sandbox witness.
+          sudo iptables -I OUTPUT 1 -m owner --uid-owner "$uid" -j REJECT
+          sudo ip6tables -I OUTPUT 1 -m owner --uid-owner "$uid" -j REJECT
+          printf 'WE01_RUNTIME_RESTORED=PASS\n'
+      - name: Credential-free sandbox and timeout witness
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +x
+          root="$(cat "$RUNNER_TEMP/we01-k1-root")"
+          uid="$(cat "$RUNNER_TEMP/we01-k1-uid")"
+          node="$(cat "$RUNNER_TEMP/we01-k1-node")"
+          # Harmless positive control under the isolated UID: known-permitted scratch
+          # writes, and a process not already under an outer seccomp filter.
+          sudo -n -u we01k1 env -i HOME="$root/home" TMPDIR="$root/tmp" PATH=/usr/bin:/bin "$node" -e '
+          const fs=require("fs");const p=process.env.TMPDIR+"/control";
+          fs.writeFileSync(p,"control",{mode:0o600});if(fs.readFileSync(p,"utf8")!=="control")process.exit(1);fs.unlinkSync(p);
+          if(!/^Seccomp:\s*0$/m.test(fs.readFileSync("/proc/self/status","utf8")))process.exit(1)'
+          # No real network request: ordinary control reaches a listening local socket;
+          # the isolated UID must be refused while both owner-based deny rules exist.
+          "$node" -e 'const s=require("net").createServer(c=>c.end());s.listen(0,"127.0.0.1",()=>console.log(s.address().port));setTimeout(()=>s.close(),90000)' > "$RUNNER_TEMP/we01-k1-port" &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true' EXIT
+          for i in {1..40}; do [[ -s "$RUNNER_TEMP/we01-k1-port" ]] && break; sleep .1; done
+          port="$(cat "$RUNNER_TEMP/we01-k1-port")"
+          [[ "$port" =~ ^[0-9]+$ ]]
+          "$node" -e 'const c=require("net").connect(Number(process.argv[1]),"127.0.0.1",()=>{c.end();});c.on("error",()=>process.exit(1))' "$port"
+          sudo -n -u we01k1 env -i HOME="$root/home" TMPDIR="$root/tmp" PATH=/usr/bin:/bin "$node" -e '
+          const c=require("net").connect(Number(process.argv[1]),"127.0.0.1",()=>{c.destroy();process.exit(1)});
+          c.on("error",()=>process.exit(0));c.setTimeout(3000,()=>{c.destroy();process.exit(1)})' "$port"
+          sudo iptables -C OUTPUT -m owner --uid-owner "$uid" -j REJECT
+          sudo ip6tables -C OUTPUT -m owner --uid-owner "$uid" -j REJECT
+          # Keep the local control socket listening until the actual browser denial witness.
+          # Independent shell-side OS observation of actual renderer processes.
+          # Probe is a local data page only; no Pocket app or hosted request.
+          sudo -n -u we01k1 env -i HOME="$root/home" TMPDIR="$root/tmp" PATH=/usr/bin:/bin \
+            CHROME_BIN="$root/chrome-linux64/chrome" "$node" -e '
+          const {chromium}=require(process.argv[1]);(async()=>{const b=await chromium.launch({executablePath:process.env.CHROME_BIN,headless:true,chromiumSandbox:true});try{const p=await b.newPage();await p.goto("data:text/html,<title>fixture</title>");if(await p.title()!=="fixture")throw Error("fixture");let blocked=false;try{await p.goto("http://127.0.0.1:"+process.argv[2],{timeout:3000})}catch(e){blocked=/ERR_(CONNECTION_REFUSED|NETWORK_ACCESS_DENIED|ADDRESS_UNREACHABLE)/.test(String(e.message))}if(!blocked)throw Error("network witness");await p.goto("data:text/html,<title>fixture</title>");require("fs").writeFileSync(process.env.TMPDIR+"/sandbox-ready","ready");await new Promise(r=>setTimeout(r,15000))}finally{await b.close()}})().catch(()=>process.exit(1))' "$root/app/node_modules/playwright-core" "$port" >/dev/null 2>&1 &
+          probe=$!
+          for i in {1..100}; do sudo test -f "$root/tmp/sandbox-ready" && break; kill -0 "$probe" 2>/dev/null || exit 1; sleep .1; done
+          sudo test -f "$root/tmp/sandbox-ready"
+          renderers=0
+          while read -r pid args; do
+            [[ "$args" != *--no-sandbox* ]] || exit 1
+            if [[ "$args" == *--type=renderer* ]]; then
+              sudo grep -Eq '^Seccomp:[[:space:]]+2$' "/proc/$pid/status"
+              sudo grep -Eq '^NoNewPrivs:[[:space:]]+1$' "/proc/$pid/status"
+              test "$(sudo readlink "/proc/$pid/ns/pid")" != "$(readlink /proc/self/ns/pid)"
+              renderers=$((renderers+1))
+            fi
+          done < <(ps -ww -u "$uid" -o pid=,args=)
+          test "$renderers" -ge 1
+          wait "$probe"
+          "$node" -e 'const c=require("net").connect(Number(process.argv[1]),"127.0.0.1",()=>{c.end();});c.on("error",()=>process.exit(1))' "$port"
+          kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true
+          trap - EXIT
+          sudo rm -f "$root/tmp/sandbox-ready"
+          # No lingering browser processes after the observation.
+          ! pgrep -u "$uid" >/dev/null
+          # Check GNU timeout's actual bounded termination using harmless processes.
+          sudo -n -u we01k1 env -i HOME="$root/home" TMPDIR="$root/tmp" PATH=/usr/bin:/bin \
+            timeout --signal=TERM --kill-after=1s 2s bash -c 'sleep 60 & wait' && exit 1 || rc=$?
+          test "$rc" = 124
+          ! pgrep -u "$uid" >/dev/null
+          printf 'WE01_SANDBOX_RENDERERS=%s\nWE01_NETWORK_DENY_CONTROL=PASS\nWE01_TIMEOUT_CONTROL=PASS\n' "$renderers"
+      - name: One bounded hosted functional smoke
+        env:
+          APPROVED_RUNNER_SHA: ${{ vars.WE01_RUNNER_SHA }}
+          APPROVED_RUN_ID: ${{ vars.WE01_RUN_ID }}
+          WE01_HOSTED_ORIGIN: ${{ vars.WE01_HOSTED_ORIGIN }}
+          WE01_HOSTED_EXPIRES_AT: ${{ vars.WE01_HOSTED_EXPIRES_AT }}
+          GATE: ${{ secrets.WE01_FICTIONAL_ACCESS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +x
+          root="$(cat "$RUNNER_TEMP/we01-k1-root")"
+          uid="$(cat "$RUNNER_TEMP/we01-k1-uid")"
+          node="$(cat "$RUNNER_TEMP/we01-k1-node")"
+          test "$GITHUB_SHA" = "$APPROVED_RUNNER_SHA"
+          test "$GITHUB_RUN_ID" = "$APPROVED_RUN_ID"
+          [[ "$WE01_HOSTED_ORIGIN" =~ ^https://pocket-we01-fictional(-[a-z0-9]+)?\.onrender\.com$ ]]
+          [[ "$GATE" =~ ^[A-Za-z0-9_-]{43,}$ ]]
+          unset gate
+          gate="$GATE"
+          unset GATE
+          expiry="$(date -u -d "$WE01_HOSTED_EXPIRES_AT" +%s)"
+          now="$(date -u +%s)"
+          (( expiry-now>330 && expiry-now<=5400 ))
+          host="$(printf '%s' "$WE01_HOSTED_ORIGIN" | cut -d/ -f3)"
+          ip="$(getent ahostsv4 "$host" | awk '$2=="STREAM"{print $1;exit}')"
+          [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          "$node" -e 'const ip=process.argv[1].split(".").map(Number);if(ip.length!==4||ip.some(x=>!Number.isInteger(x)||x<0||x>255)||ip[0]===0||ip[0]===10||ip[0]===127||ip[0]>=224||(ip[0]===169&&ip[1]===254)||(ip[0]===172&&ip[1]>=16&&ip[1]<=31)||(ip[0]===192&&ip[1]===168)||(ip[0]===100&&ip[1]>=64&&ip[1]<=127))process.exit(1)' "$ip"
+          # DNS/IPv6 and all other IPv4 destinations remain blocked for the isolated UID.
+          # This is IP/port containment, layered with the unchanged smoke's origin route
+          # and TLS validation; shared-address hosting is not an independent L7 firewall.
+          sudo cp /etc/hosts "$RUNNER_TEMP/we01-k1-hosts"
+          printf '%s %s\n' "$ip" "$host" | sudo tee -a /etc/hosts >/dev/null
+          printf '%s\n' "$ip" > "$RUNNER_TEMP/we01-k1-ip"
+          sudo iptables -I OUTPUT 1 -m owner --uid-owner "$uid" -d "$ip" -p tcp --dport 443 -j ACCEPT
+          sudo iptables -C OUTPUT -m owner --uid-owner "$uid" -j REJECT
+          sudo ip6tables -C OUTPUT -m owner --uid-owner "$uid" -j REJECT
+          # Exact reviewed bytes, private stdin gate only; no secret argv, file, or
+          # inherited environment in the browser. Filter only fixed safe smoke labels.
+          sudo test "$(sudo sha256sum "$root/app/pocket-research/2026-11-29/WORKING-EDITION/we01-hosted-functional-smoke.js" | cut -d' ' -f1)" = 8cfa99486231038ef49224eca49f2c4fc8ff133a1863062f222e05310a628035
+          printf '%s' "$gate" | sudo -n -u we01k1 env -i HOME="$root/home" TMPDIR="$root/tmp" PATH=/usr/bin:/bin \
+            CHROME_BIN="$root/chrome-linux64/chrome" WE01_HOSTED_ORIGIN="$WE01_HOSTED_ORIGIN" \
+            WE01_HOSTED_EXPIRES_AT="$WE01_HOSTED_EXPIRES_AT" WE01_HOSTED_SHA=4081d392348efebdcb147c020c9929d9314d1389 \
+            timeout --signal=TERM --kill-after=5s 325s "$node" "$root/app/pocket-research/2026-11-29/WORKING-EDITION/we01-hosted-functional-smoke.js" 2>/dev/null \
+            | awk '/^WE01_SMOKE [a-zA-Z0-9_]+(=PASS|=FUNCTIONAL_PASS_ONLY)?$/ || /^WE01_SMOKE STOP phase=[a-zA-Z0-9_]+$/ {print; fflush()} /^WE01_SMOKE RESULT=FUNCTIONAL_PASS_ONLY$/ {passed++} END{if(passed!=1)exit 1}'
+          unset gate
+          printf 'WE01_HOSTED_SMOKE_EXIT=0\n'
+      - name: Independent local cessation and cleanup
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +x
+          # Exact new UID / isolated directory only; no owner or provider processes.
+          if [[ -f "$RUNNER_TEMP/we01-k1-uid" ]]; then
+            uid="$(cat "$RUNNER_TEMP/we01-k1-uid")"
+            test "$uid" = "$(id -u we01k1)"
+            sudo pkill -TERM -u "$uid" || true
+            sleep 2
+            sudo pkill -KILL -u "$uid" || true
+            ! pgrep -u "$uid" >/dev/null
+            if [[ -f "$RUNNER_TEMP/we01-k1-ip" ]]; then
+              ip="$(cat "$RUNNER_TEMP/we01-k1-ip")"
+              if sudo iptables -C OUTPUT -m owner --uid-owner "$uid" -d "$ip" -p tcp --dport 443 -j ACCEPT; then sudo iptables -D OUTPUT -m owner --uid-owner "$uid" -d "$ip" -p tcp --dport 443 -j ACCEPT; fi
+            fi
+            if sudo iptables -C OUTPUT -m owner --uid-owner "$uid" -j REJECT; then sudo iptables -D OUTPUT -m owner --uid-owner "$uid" -j REJECT; fi
+            if sudo ip6tables -C OUTPUT -m owner --uid-owner "$uid" -j REJECT; then sudo ip6tables -D OUTPUT -m owner --uid-owner "$uid" -j REJECT; fi
+            sudo userdel we01k1
+          fi
+          if [[ -f "$RUNNER_TEMP/we01-k1-hosts" ]]; then sudo cp "$RUNNER_TEMP/we01-k1-hosts" /etc/hosts; fi
+          if [[ -f "$RUNNER_TEMP/we01-k1-root" ]]; then
+            root="$(cat "$RUNNER_TEMP/we01-k1-root")"
+            [[ "$root" =~ ^/tmp/pocket-we01-k1\.[A-Za-z0-9]+$ ]]
+            sudo rm -rf -- "$root"
+            test ! -e "$root"
+          fi
+          rm -f "$RUNNER_TEMP"/we01-k1-{root,uid,node,ip,hosts,port}
+          printf 'WE01_RUNNER_LOCAL_CLEANUP=PASS\n'
