@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   witness:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/research/task-stewardship-02-20261201' && github.event.head_commit.message == 'TASK-STEWARDSHIP-02-G17-RUN-ONCE' && github.run_attempt == 1
+    if: github.event_name == 'push' && github.ref == 'refs/heads/research/task-stewardship-02-20261201' && github.event.head_commit.message == 'TASK-STEWARDSHIP-02-G28-RUN-ONCE' && github.run_attempt == 1
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
@@ -24,10 +24,10 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = '${{ github.sha }}'
-          test "$(git rev-parse HEAD^)" = 'ef6bfc62fb0170a093c168c2b6e0a97612ba5e81'
+          test "$(git rev-parse HEAD^)" = 'c8f4fc01c5531adc0ef4486984520a416fb873be'
           test "$(git rev-parse --is-shallow-repository)" = false
           test -z "$(git status --porcelain)"
-          test "$(git diff --name-only ef6bfc62fb0170a093c168c2b6e0a97612ba5e81 HEAD | sort)" = '.github/workflows/task-stewardship-02-fictional.yml'
+          test "$(git diff --name-only c8f4fc01c5531adc0ef4486984520a416fb873be HEAD | sort)" = '.github/workflows/task-stewardship-02-fictional.yml'
           p=pocket-research/2026-12-01/TASK-STEWARDSHIP
           test "$(git hash-object "$p/schema.sql")" = 701f70d936d6559ec3890cf271d976152d3de187
           test "$(git hash-object "$p/core.js")" = 17cafb59f5cc314bd44f4c1e0a07029b778cc15c
@@ -61,59 +61,45 @@ jobs:
           test "$(git hash-object pocket-research/2026-12-01/TASK-STEWARDSHIP-02/production-preparation/owner-confirmation.js)" = f7850694a0928a608fec9f5c80f019c19b494bdf
           test "$(git hash-object pocket-research/2026-12-01/TASK-STEWARDSHIP-02/production-preparation/policy-schema.sql)" = 95a01ad17f2cf93642030f5c760d6c30e27fecb5
           test "$(git hash-object pocket-research/2026-12-01/TASK-STEWARDSHIP-02/production-preparation/policy.js)" = debf22531d52bdf2b29453c1119f3c19271b9f2c
-          test "$(git hash-object pocket-research/2026-12-01/TASK-STEWARDSHIP-02/production-preparation/runtime-binding.js)" = de8a17e8939dac6f61cc6d93fac8a73bbf21a9ef
+          test "$(git hash-object pocket-research/2026-12-01/TASK-STEWARDSHIP-02/production-preparation/runtime-binding.js)" = da09f26860e8aeadd3cbcb259b8a882bd82301c3
           test "$(git hash-object sync-service/pocket-sync-service-core.js)" = 8aac7ae0cd3da181d4b9a843f7f651d1839aec19
           test "$(git hash-object sync-service/pocket-sync-server-runtime.js)" = c7e65718c8fcf091bc24c9e345a05365514b50ff
           test "$(git hash-object pocket-research/2026-12-01/TASK-STEWARDSHIP-02/production-preparation/owner-http.js)" = 681a19b87a90a4b487b48f59b8778111b597c5a8
           test "$(git hash-object pocket-research/2026-12-01/TASK-STEWARDSHIP-02/production-preparation/provider-observer.js)" = 40ed2a0a6b7bafa6f473c1ba848ca5544b22fc8d
           test "$(git hash-object pocket-research/2026-12-01/TASK-STEWARDSHIP-02/production-preparation/activation-check.js)" = 16f47712cfb55ffacf46bf1bf3214e4275287299
-          test "$(git hash-object pocket-research/2026-12-01/TASK-STEWARDSHIP-02/production-preparation/live-entrypoint.js)" = 74e268ffbcfda676130b5c6cebdd49be97e8b7ef
+          test "$(git hash-object pocket-research/2026-12-01/TASK-STEWARDSHIP-02/production-preparation/live-entrypoint.js)" = 64c5ef7074f0fa1af825ca817f67bccce111925d
           test "$(git hash-object pocket-research/2026-12-01/TASK-STEWARDSHIP-02/production-preparation/live-binding-witness.js)" = 3aec5b8d66b64f7d465b1001918325392043554a
           test "$(git hash-object pocket-research/2026-12-01/TASK-STEWARDSHIP-02/production-preparation/LIVE-ACTIVATION.md)" = 920ecb0fe19c82549549273d328b9df00c3141c3
           test "$(git hash-object pocket-research/2026-12-01/TASK-STEWARDSHIP-02/production-preparation/ACTIVATION-PREPARATION.md)" = c367a2125c4389b69322bb39be2aaface3bc67ed
-          test "$(git hash-object pocket-research/2026-12-01/TASK-STEWARDSHIP-02/production-preparation/activation-operator.js)" = c814d9195d37a4e0a317265694863b239cdb5f6d
+          test "$(git hash-object pocket-research/2026-12-01/TASK-STEWARDSHIP-02/production-preparation/activation-operator.js)" = 53739a0e6931c32fb588281500d9e3b39d9dbbca
           test "$(git hash-object pocket-research/2026-12-01/TASK-STEWARDSHIP-02/production-preparation/activation-preparation-witness.js)" = d3612c1bb8fc03dd49494505d321a2c72a175638
           test "$(git hash-object pocket-research/2026-12-01/TASK-STEWARDSHIP-02/production-preparation/enrollment-privileges.sql)" = 43bc45c8e42406aa6fec5fbb0e238c5f64e5bc15
           test "$(git hash-object pocket-research/2026-12-01/TASK-STEWARDSHIP-02/production-preparation/owner-enrollment.js)" = 3dbced7d2f95f949ef5ea4320f5d11b8e25d013b
           test "$(git hash-object pocket-research/2026-12-01/TASK-STEWARDSHIP-02/production-preparation/provider-closure-observer.js)" = b0a4ad72265a17597b03515a1692c2845cba9801
           test "$(git hash-object pocket-research/2026-12-01/TASK-STEWARDSHIP-02/production-preparation/reviewed-brief.js)" = 1d287e955b321a00d965fc411a64149f21f59e69
+          test "$(git hash-object pocket-research/2026-12-01/TASK-STEWARDSHIP-02/production-preparation/dedicated-connection-witness.js)" = ce587d3248fc807a648b21b99a6554c0917a752e
+          test "$(git hash-object pocket-research/2026-12-01/TASK-STEWARDSHIP-02/production-preparation/dedicated-task-connection.js)" = 819052276be6726f3fe50fa7ba997dd5c77c2d19
+          test "$(git hash-object pocket-research/2026-12-01/TASK-STEWARDSHIP-02/production-preparation/DEDICATED-CONNECTION.md)" = 03e4e3104a93cb0065f2e578a58ea842015bf226
+          test "$(git hash-object sync-service/pocket-project-documents-runtime.js)" = bf3b18f1b0bc657bd36144c958cb73c3e3bf3099
           case "$(node --version)" in v24.*) ;; *) exit 1 ;; esac
           if env | cut -d= -f1 | grep -Eq '^(POCKET_PROJECT_DOCS_|POCKET_SYNC_DATABASE_URL$|DATABASE_URL$|RENDER_)'; then exit 1; fi
           test -z "$(docker ps -aq)"
           printf 'EXACT_CANDIDATE_AND_RUNNER_PREFLIGHT_PASS\n'
       - name: Install locked dependencies
         run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: Run single bounded focused task service witness
+      - name: Run single bounded dedicated connection witness
         shell: bash
         run: |
           set -euo pipefail
-          name=stewardship-fixture-${{ github.run_id }}
-          cleanup() {
-            rc=$?
-            trap - EXIT
-            docker rm -f "$name" >/dev/null 2>&1 || true
-            if docker inspect "$name" >/dev/null 2>&1; then echo CLEANUP_FAILED; exit 97; fi
-            echo FIXTURE_REMOVED
-            exit "$rc"
-          }
-          trap cleanup EXIT
-          test -z "$(ss -H -ltn 'sport = :55432')"
-          docker run --rm -d --name "$name" --network host --tmpfs /var/lib/postgresql:rw -e POSTGRES_USER=fixture -e POSTGRES_PASSWORD=fictional_fixture_only -e POSTGRES_DB=task_stewardship_fixture postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328 -c listen_addresses=127.0.0.1 -c port=55432
-          for i in $(seq 1 60); do if docker exec "$name" pg_isready -h 127.0.0.1 -p 55432 -U fixture -d task_stewardship_fixture >/dev/null 2>&1; then break; fi; sleep 1; done
-          version=$(docker exec "$name" psql -X -p 55432 -U fixture -d task_stewardship_fixture -Atqc 'SHOW server_version_num')
-          test "$version" -ge 180000 && test "$version" -lt 190000
-          test "$(docker exec "$name" psql -X -p 55432 -U fixture -d task_stewardship_fixture -Atqc 'SHOW listen_addresses')" = 127.0.0.1
-          test "$(docker exec "$name" psql -X -p 55432 -U fixture -d task_stewardship_fixture -Atqc "SELECT count(*) FROM pg_tables WHERE schemaname NOT IN ('pg_catalog','information_schema')")" = 0
-          echo PG18_LOOPBACK_EMPTY_PREFLIGHT_PASS
-          STEWARDSHIP_FIXTURE_DATABASE_URL=postgresql://fixture:fictional_fixture_only@127.0.0.1:55432/task_stewardship_fixture timeout --kill-after=5s 180s node pocket-research/2026-12-01/TASK-STEWARDSHIP-02/production-preparation/activation-preparation-witness.js
-      - name: Independently check fixture cleanup
+          timeout --kill-after=5s 90s node pocket-research/2026-12-01/TASK-STEWARDSHIP-02/production-preparation/dedicated-connection-witness.js
+      - name: Independently check fictional witness cleanup
         if: always()
         shell: bash
         run: |
           set -euo pipefail
-          name=stewardship-fixture-${{ github.run_id }}
-          if docker inspect "$name" >/dev/null 2>&1; then docker rm -f "$name"; fi
-          ! docker inspect "$name" >/dev/null 2>&1
+          if pgrep -f '[n]ode .*dedicated-connection-witness[.]js'; then
+            echo WITNESS_PROCESS_REMAINS
+            exit 97
+          fi
           test -z "$(docker ps -aq)"
-          test -z "$(ss -H -ltn 'sport = :55432')"
-          echo INDEPENDENT_FIXTURE_ABSENCE_PASS
+          echo INDEPENDENT_WITNESS_PROCESS_AND_CONTAINER_ABSENCE_PASS
