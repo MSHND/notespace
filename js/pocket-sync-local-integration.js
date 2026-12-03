@@ -3,6 +3,14 @@
 (function initialisePocketSyncLocalIntegration(global) {
   "use strict";
 
+  function recoveryPreviewOrigin() {
+    const location = global.location;
+    return location?.protocol === "https:" && (location.hostname === "localhost"
+      || (location.origin === "https://pocket-we01-fictional-recovery.onrender.com"
+        && global.document?.documentElement?.dataset?.pocketFictionalRecovery === "true"));
+  }
+
+
   const OPEN_DIAGNOSTIC_STAGE = "account-passkey-authentication-completion";
   const OPEN_DIAGNOSTIC_CODES = Object.freeze([
     "account-authentication-failed",
@@ -107,6 +115,9 @@
   }
 
   const configuredServiceRoot = currentServiceRoot();
+  const localBackupRecovery = global.document?.currentScript?.dataset?.localBackupRecovery === "true"
+    && recoveryPreviewOrigin()
+    && configuredServiceRoot === "/pocket-sync/v1";
 
   function operationId() {
     const crypto = global.crypto;
@@ -260,6 +271,10 @@
       ...authorityServices,
       envelopeService: remote.createEnvelopeService({ transport }),
       recoveryService: remote.createRecoveryService({ transport }),
+      ...(localBackupRecovery ? {
+        localBackupRecoveryFactory: (confirmPresence) =>
+          remote.createLocalBackupRecoveryOperations({ transport, confirmPresence }),
+      } : {}),
       ...(previewRequested
         ? { progressiveOpenObserverFactory: createPrivatePreviewObserver }
         : {}),
@@ -421,6 +436,7 @@
     }
 
     const integration = frozen({
+      ...(localBackupRecovery ? { localBackupRecovery: true } : {}),
       activate, resume, openExisting, getLatestOpenDiagnostic,
       captureSwitchTarget, saveSwitchTarget, discardSwitchTarget,
       recoverExisting, resumeRecovery, findRecoveryAttempt, verifyRoundTrip, admitAcceptedDeleteRestore,

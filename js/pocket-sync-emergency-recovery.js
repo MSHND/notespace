@@ -7,6 +7,14 @@ new device without adding UI, ownership, Save integration or a proof algorithm.
 (function initialisePocketSyncEmergencyRecovery(global) {
   "use strict";
 
+  function recoveryPreviewOrigin() {
+    const location = global.location;
+    return location?.protocol === "https:" && (location.hostname === "localhost"
+      || (location.origin === "https://pocket-we01-fictional-recovery.onrender.com"
+        && global.document?.documentElement?.dataset?.pocketFictionalRecovery === "true"));
+  }
+
+
   const POLICY = Object.freeze({
     version: 1,
     allowedRecoveryTargetOwners: Object.freeze(["none", "detached"]),
@@ -197,7 +205,15 @@ new device without adding UI, ownership, Save integration or a proof algorithm.
   }
 
   function validateFactory(input) {
-    const config = exactObject(input, FACTORY_FIELDS, "recovery-factory-invalid");
+    const backup = isObject(input) && Object.hasOwn(input, "localBackupRecovery");
+    const config = exactObject(input, backup ? [...FACTORY_FIELDS, "localBackupRecovery"] : FACTORY_FIELDS,
+      "recovery-factory-invalid");
+    if (backup) {
+      if (!recoveryPreviewOrigin())
+        throw recoveryError("recovery-factory-invalid");
+      requireMethods(config.localBackupRecovery, ["requestApproval", "confirmApproval", "finish"],
+        "recovery-factory-invalid", true);
+    }
     requireMethods(config.securityContract, [
       "buildRecoveryPackage", "validateOpaqueEncryptedRecord",
       "validateOpaqueMasterKeyEnvelopeRecord",
@@ -331,6 +347,33 @@ new device without adding UI, ownership, Save integration or a proof algorithm.
     return deepFreeze(jsonClone(value));
   }
 
+  function validateBackupAssertion(input) {
+    const response = exactObject(input, ["id", "rawId", "type", "response", "clientExtensionResults"],
+      "recovery-credential-failed");
+    if (response.type !== "public-key" || response.id !== response.rawId
+        || byteLength(response.id) < 1 || byteLength(response.id) > 1024) {
+      throw recoveryError("recovery-credential-failed");
+    }
+    exactObject(response.clientExtensionResults, [], "recovery-credential-failed");
+    const fields = ["clientDataJSON", "authenticatorData", "signature"];
+    if (Object.hasOwn(response.response || {}, "userHandle")) fields.push("userHandle");
+    exactObject(response.response, fields, "recovery-credential-failed");
+    for (const field of fields) {
+      if (field === "userHandle" && response.response[field] === null) continue;
+      if (byteLength(response.response[field]) < 1 || byteLength(response.response[field]) > 8192)
+        throw recoveryError("recovery-credential-failed");
+    }
+    return deepFreeze(jsonClone(response));
+  }
+
+  function validateBackupOptions(value) {
+    exactObject(value, ["challenge", "rpId", "timeout", "userVerification"], "recovery-credential-failed");
+    if (value.rpId !== global.location?.hostname || value.userVerification !== "required" || byteLength(value.challenge) !== 32
+        || !Number.isSafeInteger(value.timeout) || value.timeout < 1 || value.timeout > 120000)
+      throw recoveryError("recovery-credential-failed");
+    return deepFreeze(jsonClone(value));
+  }
+
   function validateEnvelope(input, kind, config) {
     const value = exactObject(input, [
       "envelopeId", "envelopeKind", "envelopeVersion", "deviceId", "credentialId",
@@ -399,7 +442,22 @@ new device without adding UI, ownership, Save integration or a proof algorithm.
   }
 
   function validateDraft(input, config) {
-    const draft = exactObject(input, DRAFT_FIELDS, "recovery-state-invalid");
+    const backupMode = isObject(input) && Object.hasOwn(input, "localBackupMode");
+    const draft = exactObject(input, backupMode ? [...DRAFT_FIELDS, "localBackupMode"] : DRAFT_FIELDS,
+      "recovery-state-invalid");
+    const earlyRotated = backupMode && draft.replacementAccountLocator !== null;
+    if (backupMode !== Boolean(config.localBackupRecovery) || (backupMode && draft.localBackupMode !== true))
+      throw recoveryError("recovery-state-invalid");
+    if (backupMode && draft.stage !== "ready-for-adoption"
+        && ((draft.replacementRecoveryCopyStored && !earlyRotated)
+          || (STAGES[draft.stage] >= STAGES["content-ready"]
+            && (!earlyRotated || !draft.replacementRecoveryCopyStored))))
+      throw recoveryError("recovery-state-invalid");
+    if (earlyRotated && (draft.oldRecoveryPackage !== null || draft.finishResponse !== null ||
+        draft.beginResponse !== null || draft.beginRequest !== null || draft.finishRequest !== null ||
+        draft.replacementRecoveryRoot === null || draft.replacementRecoveryEnvelope === null ||
+        draft.replacementRecoveryVerifier === null || draft.replacementRecoveryAuthorisation === null ||
+        draft.account === null)) throw recoveryError("recovery-state-invalid");
     if (draft.kind !== "pocket.sync.emergency-recovery-draft" || draft.schemaVersion !== 1
         || !Object.prototype.hasOwnProperty.call(STAGES, draft.stage)
         || !POLICY.allowedRecoveryTargetOwners.includes(draft.targetOwnerKind)
@@ -454,7 +512,9 @@ new device without adding UI, ownership, Save integration or a proof algorithm.
     }
     if (draft.finishRequest !== null) {
       exactObject(draft.finishRequest, ["apiVersion", "operationId", "recoveryCeremonyId",
-        "deviceId", "proof", "credential"], "recovery-state-invalid");
+        "deviceId", "proof", "credential", ...(backupMode ? ["backupAssertion"] : [])],
+        "recovery-state-invalid");
+      if (backupMode) validateBackupAssertion(draft.finishRequest.backupAssertion);
       validateProof(draft.finishRequest.proof);
       try {
         config.accountContract.validateFinishRegistrationRequest({
@@ -469,17 +529,17 @@ new device without adding UI, ownership, Save integration or a proof algorithm.
     const final = draft.stage === "ready-for-adoption";
     if (!final && STAGES[draft.stage] >= STAGES["ceremony-ready"]
         && STAGES[draft.stage] < STAGES["recovery-rotated"]
-        && draft.beginResponse === null) {
+        && !earlyRotated && draft.beginResponse === null) {
       throw recoveryError("recovery-state-invalid");
     }
     if (!final && STAGES[draft.stage] >= STAGES["finish-ready"]
         && STAGES[draft.stage] < STAGES["recovery-rotated"]
-        && draft.finishRequest === null) {
+        && !earlyRotated && draft.finishRequest === null) {
       throw recoveryError("recovery-state-invalid");
     }
     if (!final && STAGES[draft.stage] >= STAGES["recovery-authenticated"]
         && STAGES[draft.stage] < STAGES["recovery-rotated"]
-        && (draft.finishResponse === null || draft.account === null
+        && ((!earlyRotated && draft.finishResponse === null) || draft.account === null
           || draft.recoveryVersion < 1 || draft.keySetVersion < 1)) {
       throw recoveryError("recovery-state-invalid");
     }
@@ -519,7 +579,7 @@ new device without adding UI, ownership, Save integration or a proof algorithm.
           || draft.pendingOperation !== null) throw recoveryError("recovery-state-invalid");
     } else if (draft.ids === null
         || (STAGES[draft.stage] < STAGES["recovery-rotated"]
-          && draft.oldRecoveryPackage === null)) {
+          && !earlyRotated && draft.oldRecoveryPackage === null)) {
       throw recoveryError("recovery-state-invalid");
     }
     return deepFreeze(jsonClone(draft));
@@ -850,6 +910,17 @@ new device without adding UI, ownership, Save integration or a proof algorithm.
           proof,
           credential: serialised.credential,
         };
+        if (execution.draft.localBackupMode) {
+          const reply = await checked(execution, config.localBackupRecovery.requestApproval({
+            ...execution.draft.beginRequest, replacementCredential: request.credential,
+          }));
+          if (reply.operationId !== request.operationId || reply.recoveryCeremonyId !== request.recoveryCeremonyId
+              || reply.challenge !== execution.draft.beginResponse.challenge
+              || reply.keySetVersion !== execution.draft.beginResponse.keySetVersion)
+            throw recoveryError("recovery-credential-failed");
+          request.backupAssertion = validateBackupAssertion(await checked(execution,
+            config.localBackupRecovery.confirmApproval(validateBackupOptions(reply.backupApprovalOptions))));
+        }
         await persistDraft(execution, changedDraft(execution.draft, {
           stage: "finish-ready", finishRequest: request, pendingOperation: null,
         }));
@@ -872,8 +943,9 @@ new device without adding UI, ownership, Save integration or a proof algorithm.
       }
       let response;
       try {
-        response = await checked(execution,
-          config.recoveryService.finishRecovery(execution.draft.finishRequest));
+        response = await checked(execution, execution.draft.localBackupMode
+          ? config.localBackupRecovery.finish(execution.draft.finishRequest)
+          : config.recoveryService.finishRecovery(execution.draft.finishRequest));
       } catch (error) {
         if (error?.code === "recovery-target-changed") throw error;
         return remoteFailure("recovery-finish-unavailable", execution);
@@ -907,10 +979,15 @@ new device without adding UI, ownership, Save integration or a proof algorithm.
     }
 
     async function openMaster(execution, additionalPlans) {
-      const root = decodeBase64Url(execution.draft.oldRecoveryPackage.rootMaterial, 32);
+      const draft = execution.draft;
+      const rotated = draft.localBackupMode && draft.replacementAccountLocator !== null;
+      const envelope = rotated ? draft.replacementRecoveryEnvelope : draft.finishResponse.recoveryEnvelope;
+      const context = rotated ? {
+        syncedPocketId: draft.syncedPocketId, envelopeId: envelope.envelopeId,
+        envelopeKind: "recovery", envelopeVersion: draft.recoveryVersion,
+      } : recoveryEnvelopeContext(draft);
+      const root = decodeBase64Url(rotated ? draft.replacementRecoveryRoot : draft.oldRecoveryPackage.rootMaterial, 32);
       try {
-        const envelope = execution.draft.finishResponse.recoveryEnvelope;
-        const context = recoveryEnvelopeContext(execution.draft);
         const wrappingKey = await checked(execution, config.crypto.deriveWrappingKey(
           root, envelope.kdfSalt, context
         ));
@@ -1109,18 +1186,16 @@ new device without adding UI, ownership, Save integration or a proof algorithm.
         const authorisation = await checked(execution,
           config.crypto.createRecoveryAuthorisationKeyPair());
         const verifier = authorisation.recoveryVerifier;
-        const currentContext = {
-          syncedPocketId: execution.draft.syncedPocketId,
-          envelopeId: execution.draft.deviceEnvelope.envelopeId,
-          envelopeKind: "device",
-          envelopeVersion: 1,
-        };
-        const bundle = await checked(execution, config.crypto.openMasterKeyBundle(
-          execution.draft.deviceEnvelope.encryptedEnvelope,
-          execution.record.deviceWrappingKey,
-          currentContext,
-          [{ context, wrappingKey: derived.key }]
-        ));
+        const plans = [{ context, wrappingKey: derived.key }];
+        const bundle = execution.draft.localBackupMode ? await openMaster(execution, plans)
+          : await checked(execution, config.crypto.openMasterKeyBundle(
+            execution.draft.deviceEnvelope.encryptedEnvelope,
+            execution.record.deviceWrappingKey, {
+              syncedPocketId: execution.draft.syncedPocketId,
+              envelopeId: execution.draft.deviceEnvelope.envelopeId,
+              envelopeKind: "device", envelopeVersion: 1,
+            }, plans
+          ));
         const envelope = {
           envelopeId: context.envelopeId,
           envelopeKind: "recovery",
@@ -1143,14 +1218,16 @@ new device without adding UI, ownership, Save integration or a proof algorithm.
     }
 
     async function rotateRecovery(execution) {
-      if (STAGES[execution.draft.stage] >= STAGES["recovery-rotated"]) return null;
+      const early = execution.draft.localBackupMode === true;
+      if (early ? execution.draft.replacementAccountLocator !== null
+        : STAGES[execution.draft.stage] >= STAGES["recovery-rotated"]) return null;
       if (execution.draft.pendingOperation === "recovery-rotation-conflict") {
         return remoteFailure("recovery-rotation-conflict", execution, { resumable: false });
       }
       const kind = attemptKind(execution.draft, "recovery-rotation");
       if (execution.draft.stage !== "rotation-pending" || kind === "idempotent-retry") {
         await persistDraft(execution, changedDraft(execution.draft, {
-          stage: "rotation-pending", pendingOperation: "recovery-rotation",
+          stage: early ? "recovery-authenticated" : "rotation-pending", pendingOperation: "recovery-rotation",
         }));
       }
       let response;
@@ -1184,7 +1261,7 @@ new device without adding UI, ownership, Save integration or a proof algorithm.
         return remoteFailure("recovery-rotation-failed", execution, { resumable: false });
       }
       await persistDraft(execution, changedDraft(execution.draft, {
-        stage: "recovery-rotated",
+        stage: early ? "recovery-authenticated" : "recovery-rotated",
         keySetVersion: response.keySetVersion,
         recoveryVersion: response.recoveryVersion,
         replacementAccountLocator: response.accountLocator,
@@ -1199,7 +1276,9 @@ new device without adding UI, ownership, Save integration or a proof algorithm.
     }
 
     async function prepareReplacementPackage(execution) {
-      if (STAGES[execution.draft.stage] >= STAGES["replacement-copy-pending"]) return null;
+      const early = execution.draft.localBackupMode === true;
+      if (early ? execution.draft.replacementRecoveryPackage !== null
+        : STAGES[execution.draft.stage] >= STAGES["replacement-copy-pending"]) return null;
       let built;
       try {
         built = await checked(execution, execution.dependencies.buildRecoveryPackage({
@@ -1219,7 +1298,7 @@ new device without adding UI, ownership, Save integration or a proof algorithm.
       const candidate = built?.ok === true && built.value ? built.value : built;
       const recoveryPackage = validatePackage(candidate, config, "recovery-state-invalid");
       await persistDraft(execution, changedDraft(execution.draft, {
-        stage: "replacement-copy-pending",
+        stage: early ? execution.draft.stage : "replacement-copy-pending",
         replacementRecoveryPackage: recoveryPackage,
       }));
       return null;
@@ -1357,9 +1436,12 @@ new device without adding UI, ownership, Save integration or a proof algorithm.
     }
 
     async function continueRecovery(execution) {
-      for (const step of [beginRecovery, prepareFinish, finishRecovery, recoverContent,
-        addDeviceEnvelope, prepareReplacement, rotateRecovery, prepareReplacementPackage,
-        writeReplacementPackage]) {
+      const steps = execution.draft.localBackupMode
+        ? [beginRecovery, prepareFinish, finishRecovery, prepareReplacement, rotateRecovery,
+          prepareReplacementPackage, writeReplacementPackage, recoverContent, addDeviceEnvelope]
+        : [beginRecovery, prepareFinish, finishRecovery, recoverContent, addDeviceEnvelope,
+          prepareReplacement, rotateRecovery, prepareReplacementPackage, writeReplacementPackage];
+      for (const step of steps) {
         const result = await step(execution);
         if (result) return result;
       }
@@ -1423,6 +1505,7 @@ new device without adding UI, ownership, Save integration or a proof algorithm.
           schemaVersion: 1,
           recoveryAttemptId,
           stage: "package-staged",
+          ...(config.localBackupRecovery ? { localBackupMode: true } : {}),
           targetOwnerKind: identity.ownerKind,
           targetContinuityId: identity.continuityId,
           syncedPocketId: recoveryPackage.syncedPocketId,

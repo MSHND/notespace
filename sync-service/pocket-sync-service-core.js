@@ -1,6 +1,7 @@
 "use strict";
 
 const { createHash } = require("node:crypto");
+const { createBackupRecoveryAuthorizer } = require("./pocket-sync-backup-recovery-authorizer.js");
 
 const POLICY = Object.freeze({
   apiVersion: 1,
@@ -1234,7 +1235,20 @@ function validateRpId(rpId, trustedOrigin) {
 }
 
 function validateFactoryConfig(input) {
-  exactObject(input, [...FACTORY_FIELDS, "workingEditionPolicy"], FACTORY_FIELDS, "service-core-invalid");
+  exactObject(input, [...FACTORY_FIELDS, "workingEditionPolicy", "heldPersonalBinding", "localBackupRecovery", "hostedBackupRecovery"],
+    FACTORY_FIELDS, "service-core-invalid");
+  let heldPersonalBinding;
+  if (Object.hasOwn(input, "heldPersonalBinding")) {
+    if (Object.hasOwn(input, "workingEditionPolicy")) throw serviceError("service-core-invalid");
+    const fields = ["accountId", "syncedPocketId", "policyId"];
+    const binding = exactObject(input.heldPersonalBinding, fields, fields, "service-core-invalid");
+    if (![binding.accountId, binding.syncedPocketId].every((id) =>
+      typeof id === "string" && /^[A-Za-z0-9_-]{43}$/.test(id))) {
+      throw serviceError("service-core-invalid");
+    }
+    identifier(binding.policyId, "service-core-invalid");
+    heldPersonalBinding = frozen(binding);
+  }
   if (input.workingEditionPolicy !== undefined) {
     const policy = exactObject(input.workingEditionPolicy, ["schema", "policyId", "expiresAt", "hostedOwnerAccountId"],
       ["schema", "policyId", "expiresAt"], "service-core-invalid");
@@ -1246,6 +1260,30 @@ function validateFactoryConfig(input) {
       : (input.rpId !== "localhost" || origin.hostname !== "localhost"))) throw serviceError("service-core-invalid");
     identifier(policy.policyId, "service-core-invalid");
     isoTimestamp(policy.expiresAt);
+  }
+  let localBackupRecovery;
+  const hostedBackup = Object.hasOwn(input, "hostedBackupRecovery");
+  const localBackup = Object.hasOwn(input, "localBackupRecovery");
+  if (hostedBackup && localBackup) throw serviceError("service-core-invalid");
+  if (localBackup || hostedBackup) {
+    const fields = ["accountId", "syncedPocketId", "backupCredentialId", "lostCredentialId"];
+    const binding = exactObject(hostedBackup ? input.hostedBackupRecovery : input.localBackupRecovery,
+      fields, fields, "service-core-invalid");
+    const policy = input.workingEditionPolicy;
+    if (!policy || heldPersonalBinding || (hostedBackup
+      ? (input.rpId !== "pocket-we01-fictional-recovery.onrender.com"
+        || input.trustedOrigin !== "https://pocket-we01-fictional-recovery.onrender.com"
+        || binding.accountId !== policy.hostedOwnerAccountId)
+      : (Object.hasOwn(policy, "hostedOwnerAccountId") || input.rpId !== "localhost")))
+      throw serviceError("service-core-invalid");
+    for (const name of ["accountId", "syncedPocketId"]) {
+      canonicalBinary(binding[name], { minimum: 32, maximum: 32 }, "service-core-invalid");
+    }
+    for (const name of ["backupCredentialId", "lostCredentialId"]) {
+      canonicalBinary(binding[name], { maximum: 1024 }, "service-core-invalid");
+    }
+    if (binding.backupCredentialId === binding.lostCredentialId) throw serviceError("service-core-invalid");
+    localBackupRecovery = frozen(binding);
   }
   if (!isObject(input.store)
       || !sameKeys(input.store, ["transact"])
@@ -1288,6 +1326,8 @@ function validateFactoryConfig(input) {
     ...input,
     credentialAlgorithms: Object.freeze(input.credentialAlgorithms.slice()),
     ...(input.workingEditionPolicy ? { workingEditionPolicy: frozen(input.workingEditionPolicy) } : {}),
+    ...(heldPersonalBinding ? { heldPersonalBinding } : {}),
+    ...(localBackupRecovery ? { localBackupRecovery } : {}),
   });
 }
 
@@ -1707,22 +1747,28 @@ function validateInitialiseRecoveryRequest(input) {
 
 function validateBeginRecoveryRequest(input) {
   const value = exactObject(input, [
-    "apiVersion", "operationId", "accountLocator", "deviceId",
+    "apiVersion", "operationId", "accountLocator", "deviceId", "replacementCredential",
   ], ["apiVersion", "operationId", "accountLocator", "deviceId"]);
   if (value.apiVersion !== 1) throw serviceError("service-request-invalid");
   return frozen({ apiVersion: 1, operationId: identifier(value.operationId),
-    accountLocator: identifier(value.accountLocator), deviceId: identifier(value.deviceId) });
+    accountLocator: identifier(value.accountLocator), deviceId: identifier(value.deviceId),
+    ...(value.replacementCredential !== undefined
+      ? { replacementCredential: validateRegistrationCredential(value.replacementCredential) } : {}),
+  });
 }
 
 function validateFinishRecoveryRequest(input) {
   const value = exactObject(input, [
-    "apiVersion", "operationId", "recoveryCeremonyId", "deviceId", "proof", "credential",
+    "apiVersion", "operationId", "recoveryCeremonyId", "deviceId", "proof", "credential", "backupAssertion",
   ], ["apiVersion", "operationId", "recoveryCeremonyId", "deviceId", "proof", "credential"]);
   if (value.apiVersion !== 1) throw serviceError("service-request-invalid");
   return frozen({ apiVersion: 1, operationId: identifier(value.operationId),
     recoveryCeremonyId: identifier(value.recoveryCeremonyId),
     deviceId: identifier(value.deviceId), proof: validateRecoveryProof(value.proof),
-    credential: validateRegistrationCredential(value.credential) });
+    credential: validateRegistrationCredential(value.credential),
+    ...(value.backupAssertion !== undefined
+      ? { backupAssertion: validateAuthenticationCredential(value.backupAssertion) } : {}),
+  });
 }
 
 function validateRotateRecoveryRequest(input) {
@@ -1740,6 +1786,7 @@ function validateRotateRecoveryRequest(input) {
 function createServiceCore(input) {
   const config = validateFactoryConfig(input);
   const we01Policy = config.workingEditionPolicy || null;
+  const heldPersonalBinding = config.heldPersonalBinding || null;
   // A server-authorised fictional enrolment has exactly one account key.
   // The existing transactional account insert/unique key consumes it atomically.
   const hostedOwnerAccountId = we01Policy?.hostedOwnerAccountId || null;
@@ -1757,6 +1804,11 @@ function createServiceCore(input) {
     ceremonyLifetimeMs,
     sessionLifetimeMs,
   } = config;
+
+  const localBackupRecovery = config.localBackupRecovery || null;
+  const backupAuthorizer = localBackupRecovery ? createBackupRecoveryAuthorizer({
+    webAuthnVerifier, recoveryProofVerifier, trustedOrigin, rpId, now,
+  }) : null;
 
   function validateContext(value) {
     const context = exactObject(
@@ -1916,7 +1968,23 @@ function createServiceCore(input) {
       && !!authority.adoptionHead;
   }
 
+  // Trusted startup binding only. Deny when any persisted identity matches, even on
+  // a partial/mismatched record. Use the ordinary refusal for anonymous requests.
+  function requireUnheldRecord(collection, key, record = null) {
+    const held = heldPersonalBinding;
+    if (!held) return;
+    if ((collection === COLLECTIONS.accounts && key === held.accountId)
+        || (collection === COLLECTIONS.pockets && key === held.syncedPocketId)
+        || record?.accountId === held.accountId
+        || record?.syncedPocketId === held.syncedPocketId
+        || (collection === COLLECTIONS.accounts && record?.workingEditionPolicyId === held.policyId)
+        || (collection === COLLECTIONS.pockets && record?.workingEdition?.policyId === held.policyId)) {
+      throw serviceError("service-authorisation-failed", 403);
+    }
+  }
+
   async function readRecord(transaction, collection, key, locked = false) {
+    requireUnheldRecord(collection, key);
     let raw;
     try {
       if (locked && typeof transaction.getForUpdate !== "function")
@@ -1927,11 +1995,14 @@ function createServiceCore(input) {
     }
     if (raw === null) return null;
     if (raw === undefined) throw serviceError("service-state-invalid", 500);
+    let record;
     try {
-      return validateStoredRecord(collection, raw, key);
+      record = validateStoredRecord(collection, raw, key);
     } catch (_error) {
       throw serviceError("service-state-invalid", 500);
     }
+    requireUnheldRecord(collection, key, record);
+    return record;
   }
 
   async function readPersistenceAuthorityRecord(transaction, account, syncedPocketId, options = {}) {
@@ -1947,7 +2018,8 @@ function createServiceCore(input) {
   }
 
   async function insertRecord(transaction, collection, key, record) {
-    validateStoredRecord(collection, record, key);
+    const checked = validateStoredRecord(collection, record, key);
+    requireUnheldRecord(collection, key, checked);
     await transactionCall(transaction, "insert", [collection, key, clone(record)]);
   }
 
@@ -1955,7 +2027,9 @@ function createServiceCore(input) {
     if (record.storeVersion !== prior.storeVersion + 1) {
       throw serviceError("service-state-invalid", 500);
     }
-    validateStoredRecord(collection, record, key);
+    const checked = validateStoredRecord(collection, record, key);
+    requireUnheldRecord(collection, key, prior);
+    requireUnheldRecord(collection, key, checked);
     await transactionCall(transaction, "replace", [
       collection,
       key,
@@ -2022,7 +2096,8 @@ function createServiceCore(input) {
 
   function recoveryFinishDigest(request) {
     return sha256([1, "recovery", "finish", request.operationId,
-      request.recoveryCeremonyId, request.deviceId, request.proof, request.credential]);
+      request.recoveryCeremonyId, request.deviceId, request.proof, request.credential,
+      ...(request.backupAssertion ? [request.backupAssertion] : [])]);
   }
 
   function recoveryCredentialDigest(credential) {
@@ -2121,8 +2196,8 @@ function createServiceCore(input) {
     if (we01Policy || pocket?.workingEdition) throw serviceError("service-recovery-unavailable", 404);
   }
 
-  async function loadKeySetState(transaction, account, syncedPocketId) {
-    const keySet = await readRecord(transaction, COLLECTIONS.keySets, syncedPocketId);
+  async function loadKeySetState(transaction, account, syncedPocketId, locked = false) {
+    const keySet = await readRecord(transaction, COLLECTIONS.keySets, syncedPocketId, locked);
     if (keySet === null) return frozen({ keySet: null, envelopes: Object.freeze([]), locator: null });
     if (keySet.accountId !== account.accountId || keySet.syncedPocketId !== syncedPocketId) {
       throw serviceError("service-state-invalid", 500);
@@ -2225,7 +2300,7 @@ function createServiceCore(input) {
     return ceremony;
   }
 
-  async function authoriseSession(transaction, sessionId, atMilliseconds, locked = false) {
+  async function authoriseSession(transaction, sessionId, atMilliseconds, locked = false, forRecoveryRotation = false) {
     if (sessionId === null) {
       throw serviceError("service-authentication-required", 401, { clearSession: false });
     }
@@ -2249,10 +2324,20 @@ function createServiceCore(input) {
       throw serviceError("service-session-expired", 401, { clearSession: true });
     const credentials = await loadAccountCredentials(transaction, account);
     const credential = credentials.find((item) => item.credentialId === session.credentialId);
+    // Membership is authoritative even when the old credential row is retained.
+    if (!account.credentialIds.includes(session.credentialId)) {
+      throw serviceError("service-session-invalid", 401, { clearSession: true });
+    }
     if (credential === undefined
         || credential.accountId !== account.accountId
         || !account.credentialIds.includes(credential.credentialId)) {
       throw serviceError("service-state-invalid", 500);
+    }
+    if (!forRecoveryRotation && localBackupRecovery?.accountId === account.accountId
+        && account.syncedPocketId === localBackupRecovery.syncedPocketId) {
+      const keySet = await readRecord(transaction, COLLECTIONS.keySets, account.syncedPocketId, locked);
+      if (keySet?.recoveryStatus === "rotation-required")
+        throw serviceError("service-recovery-rotation-required", 409);
     }
     return Object.freeze({ session, account, credential, credentials });
   }
@@ -3255,7 +3340,8 @@ function createServiceCore(input) {
       );
       if (credential === null
           || (!selectionMode && account.accountId !== ceremony.accountId)
-          || credential.accountId !== account.accountId) {
+          || credential.accountId !== account.accountId
+          || !account.credentialIds.includes(request.credential.id)) {
         throw selectionAuthenticationFailure(ceremony)
           || serviceError("service-transaction-conflict", 409, { retryable: true });
       }
@@ -3852,7 +3938,8 @@ function createServiceCore(input) {
       if (request.envelope.envelopeKind === "passkey-prf") {
         const credential = await readRecord(transaction, COLLECTIONS.credentials,
           request.envelope.credentialId);
-        if (!credential || credential.accountId !== account.accountId || credential.status !== "active") {
+        if (!credential || credential.accountId !== account.accountId || credential.status !== "active"
+            || !account.credentialIds.includes(credential.credentialId)) {
           throw serviceError("service-authorisation-failed", 403);
         }
       }
@@ -4017,6 +4104,40 @@ function createServiceCore(input) {
     });
   }
 
+  async function recoveryAdmission(transaction, account, locked = false) {
+    if (backupAuthorizer && account.accountId === localBackupRecovery.accountId
+        && account.syncedPocketId === localBackupRecovery.syncedPocketId
+        && account.workingEditionPolicyId === we01Policy.policyId) {
+      const pocket = await requireOwnedPocket(transaction, account, account.syncedPocketId, ["view", "commit"], locked);
+      requireWorkingEditionScope(pocket, ["view", "commit"], true);
+      // The local client supports only steady authority and opens Starling
+      // through its normal verified Head reader, never from rollback content.
+      // Finish calls this again while holding the same authority mutation lock.
+      const authority = await readPersistenceAuthorityRecord(transaction, account,
+        account.syncedPocketId, { allowMissing: true });
+      const steadyWhole = authority && persistenceAuthorityIsSteady(authority)
+        && authority.rollbackRevision === null && authority.adoptionHead === null;
+      const steadyStarling = authority && persistenceAuthorityIsStarlingSteady(authority)
+        && authority.rollbackRevision === pocket.revision;
+      if (!steadyWhole && !steadyStarling) throw serviceError("service-recovery-unavailable", 404);
+      return pocket;
+    }
+    await denyRestrictedRecovery(transaction, account);
+    return null;
+  }
+
+  async function backupSnapshot(transaction, { account, pocket, ceremony, keySet, credential }, locked = false) {
+    const backup = await readRecord(transaction, COLLECTIONS.credentials, localBackupRecovery.backupCredentialId, locked);
+    if (!backup) throw serviceError("service-recovery-unavailable", 404);
+    return frozen({
+      binding: { ...localBackupRecovery, policyId: we01Policy.policyId, version: 1,
+        posture: "ACTIVE", recoveryAllowed: true, expiresAt: we01Policy.expiresAt },
+      approvalIssuedAt: Date.parse(ceremony.expiresAt) - ceremonyLifetimeMs,
+      account, pocket, ceremony, keySet, backup,
+      replacement: { credentialId: credential.id, credentialDigest: recoveryCredentialDigest(credential) },
+    });
+  }
+
   async function beginRecovery(value) {
     const { context, body } = invocation(value);
     if (context.sessionId !== null) throw serviceError("service-request-context-invalid", 400);
@@ -4032,15 +4153,21 @@ function createServiceCore(input) {
         if (Date.parse(existing.expiresAt) <= at) throw serviceError("service-ceremony-expired", 410);
         const account = await readRecord(transaction, COLLECTIONS.accounts, existing.accountId);
         if (!account) throw serviceError("service-state-invalid", 500);
-        await denyRestrictedRecovery(transaction, account);
+        const pocket = await recoveryAdmission(transaction, account);
         const state = await loadKeySetState(transaction, account, existing.syncedPocketId);
         if (!state.keySet || state.keySet.recoveryStatus !== "ready"
             || state.keySet.recoveryVersion !== existing.recoveryVersion
             || state.keySet.keySetVersion !== existing.keySetVersion) {
           throw serviceError("service-recovery-unavailable", 404);
         }
-        return frozen({ status: 200,
-          body: recoveryBeginBody(existing), session: null });
+        let body = recoveryBeginBody(existing);
+        if (request.replacementCredential) {
+          if (!pocket) throw serviceError("service-recovery-unavailable", 404);
+          const snap = await backupSnapshot(transaction, { account, pocket, ceremony: existing,
+            keySet: state.keySet, credential: request.replacementCredential });
+          body = frozen({ ...body, backupApprovalOptions: backupAuthorizer.options(snap) });
+        }
+        return frozen({ status: 200, body, session: null });
       }
       const locator = await readRecord(transaction, COLLECTIONS.recoveryLocators,
         request.accountLocator);
@@ -4053,7 +4180,8 @@ function createServiceCore(input) {
       }
       await requireOwnedPocket(transaction, account, locator.syncedPocketId);
       const credentials = await loadAccountCredentials(transaction, account);
-      await denyRestrictedRecovery(transaction, account);
+      await recoveryAdmission(transaction, account);
+      if (request.replacementCredential) throw serviceError("service-ceremony-invalid", 400);
       const state = await loadKeySetState(transaction, account, locator.syncedPocketId);
       if (!state.keySet || state.keySet.recoveryStatus !== "ready"
           || state.keySet.accountLocator !== request.accountLocator
@@ -4138,17 +4266,23 @@ function createServiceCore(input) {
       if (Date.parse(ceremony.expiresAt) <= at) throw serviceError("service-ceremony-expired", 410);
       const account = await readRecord(transaction, COLLECTIONS.accounts, ceremony.accountId);
       if (!account) throw serviceError("service-state-invalid", 500);
-      await denyRestrictedRecovery(transaction, account);
+      const pocket = await recoveryAdmission(transaction, account);
+      if (Boolean(pocket) !== Boolean(request.backupAssertion))
+        throw serviceError("service-recovery-unavailable", 404);
       const state = await loadKeySetState(transaction, account, ceremony.syncedPocketId);
       if (!state.keySet || state.keySet.recoveryStatus !== "ready"
           || state.keySet.recoveryVersion !== ceremony.recoveryVersion
           || state.keySet.keySetVersion !== ceremony.keySetVersion) {
         throw serviceError("service-recovery-unavailable", 404);
       }
-      return frozen({ ceremony, account, keySet: state.keySet, replay: null });
+      const snapshot = pocket ? await backupSnapshot(transaction, { account, pocket, ceremony,
+        keySet: state.keySet, credential: request.credential }) : null;
+      return frozen({ ceremony, account, keySet: state.keySet, snapshot, replay: null });
     });
     if (prepared.replay) return prepared.replay;
-    await callRecoveryProofVerifier({ syncedPocketId: prepared.ceremony.syncedPocketId,
+    const approval = prepared.snapshot
+      ? await backupAuthorizer.verify(prepared.snapshot, request.backupAssertion, request.proof) : null;
+    if (!prepared.snapshot) await callRecoveryProofVerifier({ syncedPocketId: prepared.ceremony.syncedPocketId,
       deviceId: request.deviceId, operationId: request.operationId,
       recoveryCeremonyId: request.recoveryCeremonyId,
       challenge: prepared.ceremony.challenge, recoveryVersion: prepared.ceremony.recoveryVersion,
@@ -4163,10 +4297,10 @@ function createServiceCore(input) {
     if (verified.credentialId !== request.credential.id) {
       throw serviceError("service-webauthn-failed", 400);
     }
-    const commitAt = clockMilliseconds();
-    return transact("readwrite", async (transaction) => {
+    const commit = async (transaction) => {
+      const commitAt = clockMilliseconds();
       const ceremony = await readRecord(transaction, COLLECTIONS.recoveryCeremonies,
-        request.operationId);
+        request.operationId, !!approval);
       if (!ceremony) throw serviceError("service-ceremony-invalid", 400);
       if (ceremony.finishDigest !== null) {
         return recoveryFinishReplay(transaction, ceremony, digest, commitAt);
@@ -4177,12 +4311,13 @@ function createServiceCore(input) {
           || Date.parse(ceremony.expiresAt) <= commitAt) {
         throw serviceError("service-transaction-conflict", 409, { retryable: true });
       }
-      const account = await readRecord(transaction, COLLECTIONS.accounts, ceremony.accountId);
+      const account = await readRecord(transaction, COLLECTIONS.accounts, ceremony.accountId, !!approval);
       if (!account || account.storeVersion !== prepared.account.storeVersion) {
         throw serviceError("service-transaction-conflict", 409, { retryable: true });
       }
-      await denyRestrictedRecovery(transaction, account);
-      const state = await loadKeySetState(transaction, account, ceremony.syncedPocketId);
+      const pocket = await recoveryAdmission(transaction, account, !!approval);
+      if (Boolean(pocket) !== Boolean(approval)) throw serviceError("service-recovery-unavailable", 404);
+      const state = await loadKeySetState(transaction, account, ceremony.syncedPocketId, !!approval);
       if (!state.keySet || state.keySet.storeVersion !== prepared.keySet.storeVersion
           || state.keySet.recoveryStatus !== "ready") {
         throw serviceError("service-transaction-conflict", 409, { retryable: true });
@@ -4197,9 +4332,28 @@ function createServiceCore(input) {
         publicKeyAlgorithm: verified.publicKeyAlgorithm, signCount: verified.signCount,
         transports: verified.transports, backupEligible: verified.backupEligible,
         backedUp: verified.backedUp, createdAt });
+      let retirement = null;
+      if (approval) {
+        const current = await backupSnapshot(transaction, { account, pocket, ceremony,
+          keySet: state.keySet, credential: request.credential }, true);
+        retirement = backupAuthorizer.projectCommit(approval, current);
+        if (retirement.backup) await replaceRecord(transaction, COLLECTIONS.credentials,
+          current.backup.credentialId, current.backup, retirement.backup);
+        // Local, owner-only fixture: device envelopes have no credential provenance;
+        // retire all old device grants, plus the exact retired passkey's envelopes.
+        for (const envelope of state.envelopes) {
+          if (envelope.status === "active" && (envelope.envelopeKind === "device"
+              || envelope.envelopeKind === "device-transfer"
+              || (envelope.envelopeKind === "passkey-prf" && envelope.credentialId === retirement.retiredCredentialId))) {
+            await replaceRecord(transaction, COLLECTIONS.envelopes, envelope.envelopeId, envelope,
+              frozen({ ...envelope, storeVersion: envelope.storeVersion + 1, status: "revoked",
+                encryptedEnvelopeSize: 0, encryptedEnvelope: null, revokedAt: createdAt }));
+          }
+        }
+      }
       await insertRecord(transaction, COLLECTIONS.credentials, credential.credentialId, credential);
-      const updatedAccount = frozen({ ...account, storeVersion: account.storeVersion + 1,
-        credentialIds: [...account.credentialIds, credential.credentialId] });
+      const updatedAccount = retirement ? retirement.account : frozen({ ...account,
+        storeVersion: account.storeVersion + 1, credentialIds: [...account.credentialIds, credential.credentialId] });
       await replaceRecord(transaction, COLLECTIONS.accounts, account.accountId,
         account, updatedAccount);
       const session = await createSession(transaction, account.accountId,
@@ -4221,7 +4375,9 @@ function createServiceCore(input) {
       return frozen({ status: 200,
         body: recoveryFinishBody(completed, credential.credentialId, updatedKeySet, envelope),
         session: session.instruction });
-    });
+    };
+    return approval ? transactAuthorityMutation(prepared.ceremony.syncedPocketId, commit)
+      : transact("readwrite", commit);
   }
 
   async function rotateRecovery(value) {
@@ -4233,7 +4389,7 @@ function createServiceCore(input) {
     }
     const at = clockMilliseconds();
     return transact("readwrite", async (transaction) => {
-      const authorised = await authoriseSession(transaction, context.sessionId, at);
+      const authorised = await authoriseSession(transaction, context.sessionId, at, false, true);
       const { account, credential } = authorised;
       await requireOwnedPocket(transaction, account, request.syncedPocketId, ["view", "commit"]);
       await requireRecoveryRotationCredential(transaction, account, credential, request);

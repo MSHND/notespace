@@ -355,7 +355,9 @@
         primary.hidden = true;
       } else if (mode === "recovery") {
         title.textContent = "Use recovery copy";
-        body.textContent = "Pocket will ask for your saved Recovery Copy, create a passkey for this device, then ask where to save the replacement Recovery Copy.";
+        body.textContent = integration.localBackupRecovery === true
+          ? "Choose your recovery copy and where to save its replacement. Then create a new passkey and approve it with your separate backup passkey."
+          : "Pocket will ask for your saved Recovery Copy, create a passkey for this device, then ask where to save the replacement Recovery Copy.";
         primary.textContent = "Use recovery copy";
       } else if (mode === "recovery-continue") {
         title.textContent = "Continue recovery";
@@ -386,7 +388,7 @@
       recovery.textContent = mode === "switch" ? "Discard and open Synced Pocket" : "Use recovery copy…";
       cancel.hidden = false;
       global.requestAnimationFrame?.(() => {
-        if (overlay.hidden) return;
+        if (overlay.hidden || document.getElementById("pocketPersonalRecoveryStep")?.open) return;
         const preferred = primary.hidden ? cancel : primary;
         if (preferred.hidden || preferred.disabled) focusDialogFallback();
         else preferred.focus({ preventScroll: true });
@@ -638,7 +640,9 @@
         primary.dataset.mode = "recovery";
         primary.textContent = "Use recovery copy";
         title.textContent = "Use recovery copy";
-        body.textContent = "Pocket will ask for your saved Recovery Copy, create a passkey for this device, then ask where to save the replacement Recovery Copy.";
+        body.textContent = integration.localBackupRecovery === true
+          ? "Choose your recovery copy and where to save its replacement. Then create a new passkey and approve it with your separate backup passkey."
+          : "Pocket will ask for your saved Recovery Copy, create a passkey for this device, then ask where to save the replacement Recovery Copy.";
       } else if (result?.resumable === true && typeof result.activationId === "string") {
         continuation = result.activationId;
         primary.dataset.mode = "continue";
@@ -780,7 +784,7 @@
     restart.addEventListener("click", () => void run("recovery-restart"));
     cancel.addEventListener("click", close);
     document.addEventListener("keydown", (event) => {
-      if (overlay.hidden) return;
+      if (overlay.hidden || document.getElementById("pocketPersonalRecoveryStep")?.open) return;
       if (event.key === "Tab") {
         keepDialogTab(event);
         return;

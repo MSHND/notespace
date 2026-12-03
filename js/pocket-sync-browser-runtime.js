@@ -3,6 +3,14 @@
 (function initialisePocketSyncBrowserRuntime(global) {
   "use strict";
 
+  function recoveryPreviewOrigin() {
+    const location = global.location;
+    return location?.protocol === "https:" && (location.hostname === "localhost"
+      || (location.origin === "https://pocket-we01-fictional-recovery.onrender.com"
+        && global.document?.documentElement?.dataset?.pocketFictionalRecovery === "true"));
+  }
+
+
   const SERVICE_FIELDS = Object.freeze([
     "accountService", "contentService", "envelopeService", "recoveryService",
   ]);
@@ -178,6 +186,54 @@
       crypto.getRandomValues(bytes);
       return bytes;
     };
+  }
+
+  // The previous picker consumes its user activation. Ask again through an
+  // actual click instead of invoking a second native picker after async work.
+  function recoveryStep(label, body, action) {
+    return new Promise((resolve) => {
+      const document = global.document;
+      const dialog = document?.createElement("dialog");
+      if (!dialog || typeof dialog.showModal !== "function" || !document.body) {
+        resolve(null);
+        return;
+      }
+      const heading = document.createElement("h2");
+      heading.id = "pocketPersonalRecoveryStepTitle";
+      dialog.id = "pocketPersonalRecoveryStep";
+      heading.textContent = label;
+      dialog.setAttribute("aria-labelledby", heading.id);
+      const description = document.createElement("p");
+      description.textContent = body;
+      const proceed = document.createElement("button");
+      proceed.type = "button";
+      proceed.textContent = label;
+      const cancel = document.createElement("button");
+      cancel.type = "button";
+      cancel.textContent = "Cancel";
+      cancel.autofocus = true;
+      let done = false;
+      const finish = (value) => {
+        if (done) return;
+        done = true;
+        dialog.remove();
+        resolve(value);
+      };
+      cancel.addEventListener("click", () => finish(null));
+      dialog.addEventListener("cancel", (event) => {
+        event.preventDefault();
+        finish(null);
+      });
+      proceed.addEventListener("click", () => {
+        proceed.disabled = true;
+        cancel.disabled = true;
+        try { Promise.resolve(action()).then(finish, () => finish(null)); }
+        catch (_error) { finish(null); }
+      }, { once: true });
+      dialog.append(heading, description, proceed, cancel);
+      document.body.append(dialog);
+      try { dialog.showModal(); } catch (_error) { finish(null); }
+    });
   }
 
   function recoveryPicker(environment) {
@@ -365,13 +421,18 @@
   function createRuntime(input) {
     if (!input || typeof input !== "object" || Array.isArray(input)
         || Object.keys(input).some((field) => ![...SERVICE_FIELDS, "discoveryService",
-          "persistenceAuthorityService", "objectHeadService", "environment", "progressiveOpenObserverFactory"].includes(field))
+          "persistenceAuthorityService", "objectHeadService", "environment", "progressiveOpenObserverFactory", "localBackupRecoveryFactory"].includes(field))
         || SERVICE_FIELDS.some((field) => !Object.prototype.hasOwnProperty.call(input, field))) {
       throw new Error("Pocket Sync browser runtime configuration-invalid.");
     }
     if (Object.prototype.hasOwnProperty.call(input, "progressiveOpenObserverFactory")
         && typeof input.progressiveOpenObserverFactory !== "function") {
       throw new Error("Pocket Sync browser runtime progressive-observer-invalid.");
+    }
+    const localRecovery = Object.hasOwn(input, "localBackupRecoveryFactory");
+    if (localRecovery && (typeof input.localBackupRecoveryFactory !== "function"
+        || !recoveryPreviewOrigin())) {
+      throw new Error("Pocket Sync local recovery configuration-invalid.");
     }
     const config = input;
     const environment = browserEnvironment(config.environment);
@@ -459,6 +520,13 @@
       envelopeService: config.envelopeService,
       recoveryService: config.recoveryService,
       webAuthn: Object.freeze({ createCredential: recoveryWebAuthn.createCredential }),
+      ...(localRecovery ? {
+        localBackupRecovery: config.localBackupRecoveryFactory(async () => (
+          await recoveryStep("Use backup passkey",
+            "Use the backup passkey you kept separately. The new passkey cannot approve its own recovery.",
+            () => true)
+        ) === true),
+      } : {}),
       randomBytes: browserRandom(environment),
       now,
     });
@@ -526,15 +594,60 @@
       }
     }
 
+    let selectedRecoveryFile = null;
+    async function readPersonalRecoveryFile() {
+      selectedRecoveryFile = null;
+      if (typeof global.showOpenFilePicker !== "function") return null;
+      try {
+        const handles = await runNativeFilePicker(() => global.showOpenFilePicker({
+          multiple: false,
+          types: [{ description: "Pocket recovery copy",
+            accept: { "application/json": [".json"] } }],
+        }));
+        if (handles?.length !== 1 || typeof handles[0]?.isSameEntry !== "function") return null;
+        const value = JSON.parse(await (await handles[0].getFile()).text());
+        selectedRecoveryFile = handles[0];
+        return value;
+      } catch (_error) { return null; }
+    }
+
+    async function choosePersonalReplacementFile() {
+      if (typeof global.showSaveFilePicker !== "function") return frozen({ ok: false });
+      const destination = await recoveryStep("Choose replacement file",
+        "Choose a new file for the replacement recovery copy. Keep your old file until Pocket confirms the replacement.",
+        () => runNativeFilePicker(() => global.showSaveFilePicker({
+          suggestedName: "Pocket Replacement Recovery Copy.json",
+          types: [{ description: "Pocket recovery copy",
+            accept: { "application/json": [".json"] } }],
+        })));
+      if (!destination || typeof destination.createWritable !== "function"
+          || typeof destination.getFile !== "function") return frozen({ ok: false });
+      try {
+        if (selectedRecoveryFile && await selectedRecoveryFile.isSameEntry(destination)) {
+          return frozen({ ok: false });
+        }
+      } catch (_error) { return frozen({ ok: false }); }
+      return frozen({ ok: true, destination });
+    }
+
+    async function writePersonalReplacementFile(input) {
+      const result = await writeRecoveryCopy(environment)(input);
+      if (!result?.ok) return result;
+      try {
+        const observed = await (await input.destination.getFile()).text();
+        return frozen({ ok: observed === `${JSON.stringify(input.recoveryPackage, null, 2)}\n` });
+      } catch (_error) { return frozen({ ok: false }); }
+    }
+
     function recoveryDependencies() {
       return frozen({
         captureRecoveryTarget: additionalTarget,
         isRecoveryTargetCurrent: (expected) => additionalTargetCurrent(expected)
           && additionalTargetReplaceable(expected),
-        readRecoveryPackage: recoveryPackagePicker(environment),
-        prepareReplacementRecoveryCopyDestination: recoveryPicker(environment),
+        readRecoveryPackage: localRecovery ? readPersonalRecoveryFile : recoveryPackagePicker(environment),
+        prepareReplacementRecoveryCopyDestination: localRecovery ? choosePersonalReplacementFile : recoveryPicker(environment),
         buildRecoveryPackage: (input) => buildRecoveryPackage(security, crypto, environment, input),
-        writeReplacementRecoveryCopy: writeRecoveryCopy(environment),
+        writeReplacementRecoveryCopy: localRecovery ? writePersonalReplacementFile : writeRecoveryCopy(environment),
         validateRecoveredPayload: (payload) => global.isPocketPayloadShape?.(payload) === true,
       });
     }
@@ -551,7 +664,8 @@
         found.record.deviceEnvelope.record,
         found.record.deviceWrappingKey,
         found.record.deviceEnvelope.context,
-        []
+        [],
+        localRecovery ? { semanticAuthority: true } : undefined
       );
       if (authorityPair === 2) {
         let authority = null;
@@ -560,6 +674,40 @@
           authority = (await config.persistenceAuthorityService.read({ apiVersion: 1,
             operationId, syncedPocketId: found.record.syncedPocketId }))?.authority || null;
         } catch (_error) { return safeFailure("recovery-authority-attention"); }
+        if (localRecovery && authority?.currentMode === "starling") {
+          const { record, draft } = found;
+          const currentTarget = () => additionalTargetReplaceable(target)
+            && !boundary.hasSyncedOwner?.();
+          if (target.ownerKind !== "none" || draft.localBackupMode !== true
+              || draft.stage !== "ready-for-adoption" || draft.replacementRecoveryCopyStored !== true
+              || !record.recoveryDraft || !currentTarget()) {
+            return safeFailure("recovery-target-stale");
+          }
+          const current = await additionalApi?.readLocalRecoveredStarling?.({
+            crypto, randomBytes: browserRandom(environment), contentService: config.contentService,
+            persistenceAuthorityService: config.persistenceAuthorityService,
+            objectHeadService: config.objectHeadService,
+          }, {
+            syncedPocketId: record.syncedPocketId, masterKey: bundle.masterKey,
+            semanticAuthority: bundle.semanticAuthority, rollbackRevision: record.remote.confirmedRevision,
+          }, {
+            isTargetCurrent: currentTarget,
+            validatePayload: (payload) => global.isPocketPayloadShape?.(payload) === true,
+          });
+          if (!current || !currentTarget()) return safeFailure("recovery-starling-authority-attention");
+          // File custody and the registered device envelope are complete. Finalise
+          // the journal by CAS. If the target moves or head advances afterwards,
+          // normal authenticated Open can use this exact durable device record.
+          await deviceStore.replacePocket(record.syncedPocketId, record.storeRevision, {
+            ...record, storeRevision: record.storeRevision + 1, recoveryDraft: null,
+          });
+          if (!currentTarget()) return safeFailure("recovery-target-stale");
+          return adoptAdditionalDevice({
+            target: { ownerKind: target.ownerKind, continuityId: `${target.ownerKind}:${target.continuityId}` },
+            syncedPocketId: record.syncedPocketId, masterKey: bundle.masterKey,
+            payload: current.payload, workingEditionHead: current.head,
+          });
+        }
         if (!authority || authority.currentMode !== "whole-record" || authority.transition !== null
             || authority.rollbackRevision !== null || authority.adoptionHead !== null) {
           return safeFailure("recovery-starling-authority-attention");
@@ -2458,6 +2606,8 @@
     }
 
     async function recoverExisting() {
+      if (localRecovery && additionalTarget()?.ownerKind !== "none")
+        return safeFailure("unsupported-recovery-target");
       if (!additionalTargetReplaceable()) return safeFailure("recovery-target-dirty");
       const deviceId = crypto.encodeBase64Url(browserRandom(environment)(32));
       const recovered = await recoveryOrchestrator.recover(recoveryDependencies(), { deviceId });
@@ -2467,6 +2617,8 @@
     }
 
     async function resumeRecovery(input) {
+      if (localRecovery && additionalTarget()?.ownerKind !== "none")
+        return safeFailure("unsupported-recovery-target");
       if (!input || typeof input !== "object" || Array.isArray(input)
           || Object.keys(input).length !== 1 || typeof input.recoveryAttemptId !== "string") {
         return safeFailure("invalid-recovery-input");

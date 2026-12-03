@@ -8,6 +8,14 @@ persisting session state, retrying work, or changing a Pocket owner.
 (function initialisePocketSyncRemoteClient(global) {
   "use strict";
 
+  function recoveryPreviewOrigin() {
+    const location = global.location;
+    return location?.protocol === "https:" && (location.hostname === "localhost"
+      || (location.origin === "https://pocket-we01-fictional-recovery.onrender.com"
+        && global.document?.documentElement?.dataset?.pocketFictionalRecovery === "true"));
+  }
+
+
   const POLICY = Object.freeze({
     apiVersion: 1,
     automaticRetry: false,
@@ -1333,6 +1341,66 @@ persisting session state, retrying work, or changing a Pocket owner.
     });
   }
 
+  function localBackupOptions(input, account) {
+    const options = account.validateDiscoverableAuthenticationOptions(input);
+    if (options.rpId !== global.location?.hostname || canonicalBase64urlByteLength(options.challenge) !== 32
+        || !Number.isSafeInteger(options.timeout) || options.timeout < 1 || options.timeout > 120000) {
+      throw remoteError("remote-response-invalid");
+    }
+    return options;
+  }
+
+  // Deliberate loopback-only composition. It is not called by ordinary or
+  // production bootstrap; the caller must provide a human approval prompt.
+  function createLocalBackupRecoveryOperations({ transport, confirmPresence, now = Date.now } = {}) {
+    if (!recoveryPreviewOrigin()
+        || typeof confirmPresence !== "function" || typeof now !== "function")
+      throw remoteError("remote-client-invalid");
+    const remote = validateTransport(transport);
+    const account = accountContract();
+    const security = securityContract(true);
+    const webAuthn = account.createBrowserWebAuthnAdapter(global);
+    const approvalFields = ["apiVersion", "operationId", "accountLocator", "deviceId", "replacementCredential"];
+    return Object.freeze({
+      async requestApproval(input) {
+        exactObject(input, approvalFields, approvalFields, "remote-request-invalid");
+        const { replacementCredential, ...begin } = input;
+        const request = validateBeginRecoveryRequest(begin);
+        const replacement = account.validateFinishRegistrationRequest({
+          apiVersion: 1, operationId: request.operationId, ceremonyId: request.operationId,
+          deviceId: request.deviceId, credential: replacementCredential,
+        }).credential;
+        const result = validateTransportResult(await callTransport(remote, "beginRecovery",
+          { ...request, replacementCredential: replacement }), [200]);
+        if (!isObject(result.body)) throw remoteError("remote-response-invalid");
+        const { backupApprovalOptions, ...ordinary } = result.body;
+        const response = validateBeginRecoveryResponse(ordinary, request, now, account);
+        return frozen({ ...response, backupApprovalOptions: localBackupOptions(backupApprovalOptions, account) });
+      },
+      async confirmApproval(input) {
+        const options = localBackupOptions(input, account);
+        if (await confirmPresence() !== true) throw remoteError("remote-request-rejected");
+        const credential = await webAuthn.getDiscoverableCredential(options);
+        const { authenticatorAttachment: _unused, ...backup } =
+          account.serializeDiscoverableAuthenticationCredential(credential).credential;
+        return frozen(backup);
+      },
+      async finish(input) {
+        const keys = ["apiVersion", "operationId", "recoveryCeremonyId", "deviceId",
+          "proof", "credential", "backupAssertion"];
+        exactObject(input, keys, keys, "remote-request-invalid");
+        const { backupAssertion, ...ordinary } = input;
+        const request = validateFinishRecoveryRequest(ordinary, account);
+        const backup = account.validateFinishAuthenticationRequest({ apiVersion: 1,
+          operationId: request.operationId, ceremonyId: request.recoveryCeremonyId, credential: backupAssertion,
+        }).credential;
+        const result = validateTransportResult(await callTransport(remote, "finishRecovery",
+          { ...request, backupAssertion: backup }), [200]);
+        return validateFinishRecoveryResponse(result.body, request, account, security);
+      },
+    });
+  }
+
   function createContentService({ transport } = {}) {
     const remote = validateTransport(transport);
     const contract = securityContract();
@@ -1702,5 +1770,6 @@ persisting session state, retrying work, or changing a Pocket owner.
     createPocketDiscoveryService,
     createEnvelopeService,
     createRecoveryService,
+    createLocalBackupRecoveryOperations,
   });
 })(typeof window !== "undefined" ? window : globalThis);

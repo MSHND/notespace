@@ -2,6 +2,14 @@
 (function initialisePocketSyncAdditionalDevice(global) {
   "use strict";
 
+  function recoveryPreviewOrigin() {
+    const location = global.location;
+    return location?.protocol === "https:" && (location.hostname === "localhost"
+      || (location.origin === "https://pocket-we01-fictional-recovery.onrender.com"
+        && global.document?.documentElement?.dataset?.pocketFictionalRecovery === "true"));
+  }
+
+
   const LIMIT = 2 ** 20;
   const FACTORY = ["crypto", "deviceStore", "accountClient", "discoveryService", "contentService", "envelopeService", "randomBytes", "now"];
   const AUTHORITY_FACTORY = ["persistenceAuthorityService", "objectHeadService"];
@@ -743,5 +751,23 @@
     if (!config) throw new Error("Pocket Sync additional device configuration is invalid.");
     return freeze({ openExisting: openExisting.bind(config) });
   }
-  global.PocketSyncAdditionalDevice = freeze({ createAdditionalDeviceOpener });
+  // The same authenticated and fully materialized read as normal Open,
+  // with no whole-record fallback. Only the local backup recovery composition
+  // calls this, after the replacement copy and device envelope are durable.
+  async function readLocalRecoveredStarling(configuration, recovered, expected) {
+    if (!recoveryPreviewOrigin()
+        || !id(recovered?.syncedPocketId) || !recovered?.semanticAuthority
+        || typeof expected?.isTargetCurrent !== "function"
+        || typeof expected?.validatePayload !== "function"
+        || expected.isTargetCurrent() !== true) return null;
+    const authority = await readAuthority(configuration, recovered.syncedPocketId);
+    if (authority?.mode !== "starling" || authority.rollbackRevision !== recovered.rollbackRevision)
+      return null;
+    const current = await readStarlingCurrent(configuration, recovered.syncedPocketId,
+      recovered.masterKey, recovered.semanticAuthority, expected, authority);
+    if (current?.restricted !== true || current.revision !== recovered.rollbackRevision
+        || expected.isTargetCurrent() !== true) return null;
+    return freeze({ payload: current.payload, head: current.head });
+  }
+  global.PocketSyncAdditionalDevice = freeze({ createAdditionalDeviceOpener, readLocalRecoveredStarling });
 })(typeof window !== "undefined" ? window : globalThis);

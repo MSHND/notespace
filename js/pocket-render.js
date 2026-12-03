@@ -4,7 +4,9 @@
 // reaches the reviewed static HTTP boundary; it grants no service authority.
 const we01PaperPreviewEnabled = (() => {
   const loc = globalThis.location;
-  return loc?.protocol === "https:" && loc.hostname === "localhost"
+  return loc?.protocol === "https:" && (loc.hostname === "localhost"
+    || (loc.origin === "https://pocket-we01-fictional-recovery.onrender.com"
+      && globalThis.document?.documentElement?.dataset?.pocketFictionalRecovery === "true"))
     && loc.pathname === "/" && loc.search === "" && loc.hash === "#we01-fictional";
 })();
 function workingEditionPaperPreview() { return we01PaperPreviewEnabled; }
